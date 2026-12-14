@@ -212,3 +212,9 @@ OAuth 控制台显示项目为 External + Testing。即时刷新复测已通过�
 两项服务和两项旧修订均已核对为 Ready。现网使用同一镜像 `asia-east1-docker.pkg.dev/timewhere/timewhere-mcp/pilot@sha256:8be19d8d823d7fb8fcba7bfe004dd2b46d7e8918f9abf928dc65321fd9625035`，issuer 的白名单引用固定版本 `2`。Cloud Build `96f3301a-e0fa-415a-89b8-4eae8d627153` 返回 `SUCCESS`；从该构建读取解析后的源码归档并按对象版本下载，归档内 23 个构建输入的 SHA-256 与固定仓库逐文件一致。这是已部署镜像到当前源码的可核对证据，不是从 Git 提交构建的证明，也不保证以后重建出的镜像摘要相同。
 
 操作详见 [P1 部署和回滚](../../services/cloud-mcp/README.md#p1-部署和回滚)。待确认的独立提交只包含本方案与 `services/cloud-mcp/` 的源码、锁文件、构建配置、测试和说明；不带构建产物、凭据或其他现有改动。当前尚未暂存、提交、推送或重新发布。
+
+#### 试点 A：自动上传与云端读取复测
+
+- 2026-12-15（北京时间），试点 A 重新安装并配置已有的 TimeWhere Chrome 控件后，本机同步历史显示 `local_write`（本地变更自动触发）、`synced`，对应的快照时间为 `02:31:57.032`。随后只读核对 Drive，快照正文时间与本机记录一致，晚于 2026-07-16 的旧快照。此次复测未手动触发同步。
+- 随后通过 `timewhere_cloud_mcp` 的 HTTP 入口查询试点 A。`timewhere_space_status` 与 `timewhere_tasks_list` 返回的快照时间均为 `02:49:50.025`，Drive 文件修改时间为 `02:49:52.298`，确认 MCP 读到了比 `02:31:57.032` 更新的快照。已对未完成状态完成分页查询；仅记录查询结果与版本一致性，不记录任务内容。本轮未验证 `02:49:50.025` 这版的上传触发方式。
+- 已确认的自动上传来自现有 Chrome 控件；MCP 查询和诊断均未写入 Drive，未修改 Chrome 控件、Desktop 或同步协议，也未重新部署。
