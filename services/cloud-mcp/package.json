@@ -1,0 +1,31 @@
+{
+  "name": "timewhere-cloud-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test build/test/*.test.js",
+    "start": "node build/src/main.js",
+    "connection": "node build/src/connection-cli.js",
+    "smoke": "node build/src/remote-smoke.js",
+    "preflight": "node build/src/preflight.js"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "9.4.1",
+    "@google-cloud/kms": "6.5.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jose": "6.3.1",
+    "oidc-provider": "9.16.1",
+    "openid-client": "6.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/oidc-provider": "9.16.1",
+    "typescript": "5.9.3"
+  }
+}
