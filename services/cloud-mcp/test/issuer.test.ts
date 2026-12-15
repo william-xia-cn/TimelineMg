@@ -85,7 +85,16 @@ test('issuer requires PKCE and produces audience-bound access tokens for only th
     const wrongTarget = await fetch(authorize(CODEX_CLIENT, codexRedirect, 'tasks.read', 'https://other.example.test/mcp'), { redirect: 'manual' });
     assert.equal(new URL(wrongTarget.headers.get('location')!).searchParams.get('error'), 'invalid_target');
 
-    async function login(client: string, redirect: string, scope: string) {
+    const offline = 'tasks.read offline_access';
+    const silent = authorize(CODEX_CLIENT, codexRedirect, offline);
+    silent.searchParams.set('prompt', 'none');
+    const silentResponse = await fetch(silent, { redirect: 'manual' });
+    const silentCallback = new URL(silentResponse.headers.get('location')!);
+    assert.equal(silentCallback.origin + silentCallback.pathname, codexRedirect);
+    assert.equal(silentCallback.searchParams.get('error'), 'login_required');
+    assert.equal(silentCallback.searchParams.get('state'), 'local-test');
+
+    async function login(client: string, redirect: string, scope: string, prompt?: string, expectRenewal = false) {
         const jar = new Map<string, { value: string; path: string }>();
         const request = async (location: string | URL, method = 'GET', from = origin) => {
             const url = new URL(location, origin);
@@ -104,7 +113,9 @@ test('issuer requires PKCE and produces audience-bound access tokens for only th
             }
             return response;
         };
-        const initial = await request(authorize(client, redirect, scope));
+        const authorization = authorize(client, redirect, scope);
+        if (prompt) authorization.searchParams.set('prompt', prompt);
+        const initial = await request(authorization);
         assert.equal(initial.status, 303, await initial.text());
         const start = initial.headers.get('location')!;
         const form = await request(start);
@@ -125,6 +136,7 @@ test('issuer requires PKCE and produces audience-bound access tokens for only th
         assert.equal(resume.status, 303, await resume.text());
         const consentForm = await request(resume.headers.get('location')!);
         assert.ok(consentForm.headers.get('content-security-policy')?.includes("form-action 'self' " + new URL(redirect).origin + ';'));
+        assert.equal((await consentForm.text()).includes('续期'), expectRenewal);
         const consent = await request(resume.headers.get('location')!, 'POST');
         assert.equal(consent.status, 303, await consent.text());
         const result = await request(consent.headers.get('location')!);
@@ -135,15 +147,45 @@ test('issuer requires PKCE and produces audience-bound access tokens for only th
             redirect_uri: redirect, code_verifier: verifier, resource });
         const token = await fetch(origin + '/token', { method: 'POST', body: exchange });
         assert.equal(token.status, 200, await token.clone().text());
-        assert.equal((await fetch(origin + '/token', { method: 'POST', body: exchange })).status, 400);
+        if (!expectRenewal) {
+            assert.equal((await fetch(origin + '/token', { method: 'POST', body: exchange })).status, 400);
+        }
         const payload = await token.json();
-        return verify(payload.access_token);
+        assert.equal(payload.expires_in, 600);
+        return { caller: await verify(payload.access_token), refreshToken: payload.refresh_token as string | undefined };
     }
+    const aCaller = { subject: pilotSubject('test-a'), clientId: CODEX_CLIENT, scopes: ['tasks.read'] };
     const a = await login(CODEX_CLIENT, codexRedirect, 'tasks.read access.manage');
-    assert.deepEqual(a, { subject: pilotSubject('test-a'), clientId: CODEX_CLIENT, scopes: ['tasks.read'] });
+    assert.deepEqual(a, { caller: aCaller, refreshToken: undefined });
+
+    const refresh = (client: string, refreshToken: string) => fetch(origin + '/token', {
+        method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', client_id: client,
+            refresh_token: refreshToken, resource })
+    });
+    for (const prompt of [undefined, 'login', 'consent']) {
+        const renewable = await login(CODEX_CLIENT, codexRedirect, offline, prompt, true);
+        assert.deepEqual(renewable?.caller, aCaller);
+        assert.ok(renewable?.refreshToken);
+        const renewal = await refresh(CODEX_CLIENT, renewable.refreshToken);
+        assert.equal(renewal.status, 200);
+        const renewed = await renewal.json();
+        assert.equal(renewed.expires_in, 600);
+        assert.deepEqual(await verify(renewed.access_token), aCaller);
+        assert.ok(renewed.refresh_token);
+        assert.notEqual(renewed.refresh_token, renewable.refreshToken);
+        assert.equal((await refresh(CODEX_CLIENT, renewed.refresh_token)).status, 200);
+        const replay = await refresh(CODEX_CLIENT, renewable.refreshToken);
+        assert.equal(replay.status, 400);
+        assert.equal((await replay.json()).error, 'invalid_grant');
+    }
+
     signedIn = 'test-b';
-    const b = await login(MANAGE_CLIENT, manageRedirect, 'tasks.read access.manage');
-    assert.deepEqual(b, { subject: pilotSubject('test-b'), clientId: MANAGE_CLIENT, scopes: ['access.manage'] });
+    const b = await login(MANAGE_CLIENT, manageRedirect, 'tasks.read access.manage offline_access', 'consent');
+    assert.deepEqual(b, { caller: { subject: pilotSubject('test-b'), clientId: MANAGE_CLIENT, scopes: ['access.manage'] },
+        refreshToken: undefined });
+    const manageRefresh = await refresh(MANAGE_CLIENT, 'synthetic-refresh-token');
+    assert.equal(manageRefresh.status, 400);
+    assert.equal((await manageRefresh.json()).error, 'unauthorized_client');
     signedIn = 'unlisted';
     assert.equal(await login(CODEX_CLIENT, codexRedirect, 'tasks.read'), null);
 });

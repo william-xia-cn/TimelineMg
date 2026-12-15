@@ -88,6 +88,19 @@ function getCookie(req: IncomingMessage, name: string) {
     return values.length === 1 ? values[0].slice(name.length + 1) : '';
 }
 
+function addCodexConsentPrompt(url: URL) {
+    const params = url.searchParams;
+    if (['client_id', 'scope', 'response_type', 'prompt'].some(key => params.getAll(key).length > 1) ||
+        params.get('client_id') !== CODEX_CLIENT || params.get('response_type') !== 'code' ||
+        !params.get('scope')?.split(' ').includes('offline_access')) return false;
+
+    const prompts = (params.get('prompt') ?? '').split(' ').filter(Boolean);
+    if (prompts.includes('none') || prompts.includes('consent')) return false;
+    // oidc-provider filters offline_access before it decides whether to show its consent screen.
+    params.set('prompt', [...prompts, 'consent'].join(' '));
+    return true;
+}
+
 function issuerFailure(stage: string, error: unknown) {
     const data = error as { code?: unknown; error?: unknown; status?: unknown } | undefined;
     const code = typeof data?.code === 'number' || (typeof data?.code === 'string' && /^OAUTH_[A-Z0-9_]+$/.test(data.code))
@@ -212,8 +225,11 @@ export function createIssuer(options: IssuerOptions) {
             return;
         }
         if (req.method !== 'GET') return response(res, 400, '<h1>无效的授权请求</h1>');
+        const renewal = clientId === CODEX_CLIENT && interaction.prompt.name === 'consent' &&
+            String(interaction.params.scope ?? '').split(' ').includes('offline_access')
+            ? '<p>同意后，Codex 可以在访问令牌到期后续期，权限仍限于只读查询。</p>' : '';
         return response(res, 200,
-            `<h1>TimeWhere MCP</h1><p>${name}</p><form action="${interactionPath}" method="post"><button>${
+            `<h1>TimeWhere MCP</h1><p>${name}</p>${renewal}<form action="${interactionPath}" method="post"><button>${
                 interaction.prompt.name === 'login' ? '使用 Google 测试账号登录' : '同意授权'
             }</button></form>`, ' ' + (interaction.prompt.name === 'login' ? 'https://accounts.google.com' :
                 new URL(clientId === CODEX_CLIENT ? options.codexRedirect : options.manageRedirect).origin));
@@ -232,6 +248,9 @@ export function createIssuer(options: IssuerOptions) {
                 else res.end();
             });
             return;
+        }
+        if (req.method === 'GET' && url.pathname === '/auth' && addCodexConsentPrompt(url)) {
+            req.url = url.pathname + url.search;
         }
         return callback(req, res);
     });
