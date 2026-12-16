@@ -9,6 +9,7 @@ export const CODEX_CLIENT = 'timewhere-codex-pilot';
 export const MANAGE_CLIENT = 'timewhere-connection-pilot';
 const interactionPath = '/authorize-ui';
 const ttlSeconds = pilotFlowTtlSeconds;
+const codexRefreshTtlSeconds = 24 * 60 * 60;
 const digest = (value: string) => createHash('sha256').update(value).digest('base64url');
 export const pilotSubject = (googleSubject: string) => 'google:' + digest(googleSubject);
 
@@ -130,7 +131,10 @@ export function createIssuer(options: IssuerOptions) {
         jwks: options.jwks,
         pkce: { required: () => true },
         scopes: ['openid', 'offline_access'],
-        ttl: { AccessToken: 600, AuthorizationCode: 90, Interaction: ttlSeconds, Session: 3600, RefreshToken: 3600 },
+        ttl: {
+            AccessToken: 600, AuthorizationCode: 90, Interaction: ttlSeconds, Session: 3600,
+            RefreshToken: (_ctx, _token, client) => client.clientId === CODEX_CLIENT ? codexRefreshTtlSeconds : 3600
+        },
         cookies: {
             keys: [options.cookieKey],
             short: { secure, httpOnly: true, sameSite: 'lax' },

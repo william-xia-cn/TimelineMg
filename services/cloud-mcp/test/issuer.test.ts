@@ -188,4 +188,50 @@ test('issuer requires PKCE and produces audience-bound access tokens for only th
     assert.equal((await manageRefresh.json()).error, 'unauthorized_client');
     signedIn = 'unlisted';
     assert.equal(await login(CODEX_CLIENT, codexRedirect, 'tasks.read'), null);
+
+    await t.test('Codex has a rolling 24-hour idle window without extending access tokens', async t => {
+        const issuedAt = Math.floor(Date.now() / 1000) * 1000;
+        t.mock.timers.enable({ apis: ['Date'], now: issuedAt });
+        const hour = 60 * 60 * 1000;
+        const atHours = (hours: number, offset = 0) => t.mock.timers.setTime(issuedAt + hours * hour + offset);
+        signedIn = 'test-a';
+        const issue = async () => {
+            const result = await login(CODEX_CLIENT, codexRedirect, offline, undefined, true);
+            assert.ok(result?.refreshToken);
+            return result.refreshToken;
+        };
+        const renew = async (refreshToken: string) => {
+            const response = await refresh(CODEX_CLIENT, refreshToken);
+            assert.equal(response.status, 200);
+            const result = await response.json();
+            assert.equal(result.expires_in, 600);
+            assert.deepEqual(await verify(result.access_token), aCaller);
+            assert.ok(result.refresh_token);
+            assert.notEqual(result.refresh_token, refreshToken);
+            return result.refresh_token as string;
+        };
+        const reject = async (refreshToken: string) => {
+            const response = await refresh(CODEX_CLIENT, refreshToken);
+            assert.equal(response.status, 400);
+            assert.equal((await response.json()).error, 'invalid_grant');
+        };
+        const overnight = await issue();
+        const forReplay = await issue();
+        const nearExpiry = await issue();
+        const atExpiry = await issue();
+
+        atHours(8);
+        const rotated = await renew(overnight);
+        const replaySuccessor = await renew(forReplay);
+        await reject(forReplay);
+        await reject(replaySuccessor);
+
+        atHours(24, -1000);
+        await renew(nearExpiry);
+        atHours(24);
+        await reject(atExpiry);
+        // An unrelated grant still works, measured from its last rotation.
+        atHours(32, -1000);
+        await renew(rotated);
+    });
 });
