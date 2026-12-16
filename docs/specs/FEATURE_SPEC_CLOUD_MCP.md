@@ -306,6 +306,26 @@ gcloud run services update-traffic timewhere-mcp-issuer --project=timewhere --re
 
 切流后，C 的独立 Codex 会话只列出自有空间，状态、任务列表、详情及写入所需快照版本可读；发现 5 个只读工具及 6 个写工具，向 A/B 发出的跨空间读取均被拒绝。C 开通验收没有调用写工具、建测试任务、写入 Drive 或触发 Chrome 同步，不记为 C 已实测写入。
 
+#### 云端写入观测部署与验收（`dde263e`）
+
+**部署（2026-12-17，北京时间）。** 在 `timewhere / asia-east1` 仅更新云端 MCP 应用服务 `timewhere-cloud-mcp`。从提交 `dde263e` 构建不可变镜像，创建零流量修订 `timewhere-cloud-mcp-write-obs-dde263e`；确认就绪、运行配置除镜像外一致后切至 **100%** 流量。A/B/C 的空间绑定及读写权限保持不变；三个独立 Codex 会话均能只读查询各自空间、发现写工具，跨空间读取被拒绝。未调用写工具，也未变更授权服务、`timewhere-auth`、Chrome 控件或 Desktop。
+
+**回滚点。** 切流前承接 100% 流量的修订为 `timewhere-cloud-mcp-crud-c-20261217`。下列命令仅作记录，未执行。切流回滚只恢复 MCP 应用版本；独立的定时扫描、告警策略和通知渠道不会随之停用，若需调整须另行确认。
+
+```sh
+gcloud run services update-traffic timewhere-cloud-mcp --project=timewhere --region=asia-east1 --to-revisions=timewhere-cloud-mcp-crud-c-20261217=100
+```
+
+**只读锁龄扫描。** Cloud Scheduler 每 **5 分钟**（`*/5 * * * *`）触发同区域的 Cloud Run Job `timewhere-mcp-write-lock-scan`。独立运行身份只授予默认 Firestore 数据库的文档读取权限，扫描器仅按三个试点空间的固定路径读取锁状态和创建时间，不访问 Drive、不修改锁、不自动解锁。首轮真实定时执行于北京时间 `04:50` 成功，汇总为 **0 个锁异常**；这是该次扫描结果，不是无锁保证。
+
+| 合成告警 | 日志与通知验收 |
+| --- | --- |
+| `write_review_required` | 人工复核事件入库，收到告警通知 |
+| 持续 `write_busy` | 用阻塞锁龄超过 300 秒的合成事件验证，事件入库并收到告警通知 |
+| `stale_write_lock` | 用遗留锁合成事件验证，事件入库并收到锁龄告警通知 |
+
+三条通知都实收于项目内 Pub/Sub 拉取订阅 `timewhere-mcp-write-alerts-ops`。验证使用独立的合成日志和临时策略；临时策略已清理，三条正式策略仍启用。**通知目前只到项目内 Pub/Sub，未接入邮件、聊天或外部 webhook。** 本次没有制造现网写冲突、创建或解锁测试锁，也未写入 Drive；方案不记录账号、凭据、任务内容或原始锁数据。
+
 #### Chrome 自动同步观察（待诊断）
 
 - **现象：** 验收期间用户多次观察到自动同步没有及时反映变化；手动同步并刷新 Planner 后，更新和删除可见。没有取得对应时段的本机同步记录，不能判定是未触发、同步未成功，还是仅列表未刷新。
