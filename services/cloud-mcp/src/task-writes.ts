@@ -6,6 +6,7 @@ import type { PilotWriteGrant } from './pilot-write-config.js';
 import { detailInput, snapshotDigest, spaceInput } from './tasks.js';
 import { requireSpace, ServiceError, type Caller, type CredentialVault, type Space, type Store } from './types.js';
 import type { WriteJournal } from './write-journal.js';
+import { observeTaskWrite, type WriteLogger } from './write-observability.js';
 
 const fields = { idempotency_key: z.string().min(1).max(128) };
 const version = { expected_snapshot_version: z.string().regex(/^[A-Za-z0-9_-]{43}$/) };
@@ -119,7 +120,7 @@ export class TaskWrites {
     constructor(private readonly grants: ReadonlyMap<string, PilotWriteGrant>, private readonly store: Store,
         private readonly google: Pick<Google, 'refresh' | 'findSyncFile' | 'downloadSyncFile' | 'syncFileContent' | 'replaceBoundSyncFile'>,
         private readonly vault: CredentialVault, private readonly journal: WriteJournal,
-        private readonly now = () => new Date().toISOString()) {}
+        private readonly now = () => new Date().toISOString(), private readonly writeLogger?: WriteLogger) {}
 
     private async authorize(caller: Caller, id: string) {
         const pin = this.grants.get(id);
@@ -159,7 +160,11 @@ export class TaskWrites {
         return { status: 'ok', space_id: spaceId, plans: items('plans'), buckets: items('buckets'), labels: items('labels') };
     }
 
-    async execute(caller: Caller, command: Command) {
+    execute(caller: Caller, command: Command) {
+        return observeTaskWrite(command.input.space_id, command.kind, () => this.write(caller, command), this.writeLogger);
+    }
+
+    private async write(caller: Caller, command: Command) {
         const spaceId = command.input.space_id;
         const { space, binding } = await this.authorize(caller, spaceId);
         const key = snapshotDigest(stableJson([caller.subject, caller.clientId, space.generation, binding.fileId, command.input.idempotency_key]));

@@ -1,4 +1,4 @@
-import type { Firestore } from '@google-cloud/firestore';
+import { Timestamp, type Firestore } from '@google-cloud/firestore';
 import { ServiceError } from './types.js';
 
 export type WriteReceipt = { status: 'ok'; space_id: string; task_id: string; snapshot_version: string; cloud_updated_at: string };
@@ -8,6 +8,15 @@ export interface WriteJournal {
     complete(space: string, key: string, result: WriteReceipt): Promise<void>;
     cancel(space: string, key: string): Promise<void>;
     cancelBeforeUpload(space: string, key: string): Promise<void>;
+}
+
+export function writeLockTime(value: unknown): number | undefined {
+    const ms = value instanceof Timestamp ? value.toMillis() : value instanceof Date ? value.getTime() : NaN;
+    return Number.isFinite(ms) ? ms : undefined;
+}
+
+export class WriteBusyError extends ServiceError {
+    constructor(readonly sinceMs?: number) { super('write_busy'); }
 }
 
 export class FirestoreWriteJournal implements WriteJournal {
@@ -25,7 +34,9 @@ export class FirestoreWriteJournal implements WriteJournal {
             if (operation.exists && operation.get('fingerprint') !== fingerprint) throw new ServiceError('idempotency_conflict');
             if (operation.get('status') === 'verified') return operation.get('result') as WriteReceipt;
             if (lease.get('status') === 'pending') throw new ServiceError('write_review_required');
-            if (lease.exists || operation.exists) throw new ServiceError('write_busy');
+            if (lease.exists || operation.exists) {
+                throw new WriteBusyError(writeLockTime((lease.exists ? lease : operation).get('createdAt')));
+            }
             tx.create(lock, { key, status: 'preparing', createdAt: new Date() });
             tx.create(receipt, { fingerprint, status: 'preparing', createdAt: new Date() });
             return null;

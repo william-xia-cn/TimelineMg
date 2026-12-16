@@ -15,6 +15,7 @@ import { TaskWrites } from '../src/task-writes.js';
 import { Queries, snapshotDigest } from '../src/tasks.js';
 import type { Caller, CredentialVault, Space, Store } from '../src/types.js';
 import { FirestoreWriteJournal } from '../src/write-journal.js';
+import type { WriteLogger } from '../src/write-observability.js';
 
 const sync = createRequire(import.meta.url)('../../../../extension/shared/js/google-sync.js');
 const synthetic = (table: string, record: { id: string | number; [key: string]: unknown }) => {
@@ -59,7 +60,7 @@ function firestoreDouble() {
     return { db, docs };
 }
 
-function setup() {
+function setup(writeLogger: WriteLogger = () => {}) {
     const { db, docs } = firestoreDouble();
     const a: Caller = { subject: pilotSubject('fixture-a'), clientId: CODEX_CLIENT, scopes: ['tasks.read'] };
     const b: Caller = { ...a, subject: pilotSubject('fixture-b') };
@@ -117,7 +118,7 @@ function setup() {
             const key = 'TIMEWHERE_PILOT_' + suffix.toUpperCase() + '_WRITE';
             return [[key, '1'], [key + '_SUBJECT', pilotSubject('fixture-' + suffix)], [key + '_FILE_ID', 'fixture-file-' + suffix]];
         }));
-        return new TaskWrites(pilotWriteGrants(env), store, google, vault, new FirestoreWriteJournal(db));
+        return new TaskWrites(pilotWriteGrants(env), store, google, vault, new FirestoreWriteJournal(db), undefined, writeLogger);
     };
     return { a, b, c, docs, writer, transport: transports.get('a')!, transports, spaces, google, vault, store, driveCalls: () => driveCalls };
 }
@@ -176,7 +177,8 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
 });
 
 test('Drive journals replay across instances, reject conflicting keys, and keep unverified uploads blocked', async () => {
-    const s = setup();
+    const events: Parameters<WriteLogger>[0][] = [];
+    const s = setup(event => events.push(event));
     const first = await s.writer().execute(s.a, create);
     assert.equal((await s.writer().execute(s.a, create)).task_id, first.task_id);
     await assert.rejects(s.writer().execute(s.a, { ...create, input: { ...data, title: 'Different' } }), reason('idempotency_conflict'));
@@ -188,6 +190,11 @@ test('Drive journals replay across instances, reject conflicting keys, and keep 
     await assert.rejects(s.writer().execute(s.a, { ...create, input: { ...data, idempotency_key: 'third' } }), reason('write_review_required'));
     assert.equal(s.transport.writes, 2);
     assert.doesNotMatch(JSON.stringify([...s.docs]), /Protected|New|fixture-file/);
+    assert.deepEqual(events.map(({outcome, reason, alert}) => [outcome, reason, alert]), [
+        ['verified', undefined, undefined], ['replayed', undefined, undefined], ['failed', 'idempotency_conflict', undefined],
+        ...Array.from({length: 3}, () => ['failed', 'write_review_required', 'review_required'])
+    ]);
+    assert.doesNotMatch(JSON.stringify(events), /New|fixture-file|response lost|sealed-synthetic|task_id|snapshot_version/);
 });
 
 test('transactional space lock blocks a second writer and an immediate overwrite fails read-back', async () => {

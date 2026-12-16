@@ -87,6 +87,14 @@ gcloud run services update-traffic timewhere-cloud-mcp --project=timewhere --reg
 2. A 用既有会话运行 `node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-a --global --expect-write`，不重新登录。B/C 分别在已存在的独立 `CODEX_HOME` 下运行，不改全局 A。例：`node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-b --expect-read-only`；经批准开启 B 后改用 `--expect-write`，C 仍为 `--expect-read-only`。C 获准后同样执行。脚本验证授权空间、跨空间读拒绝、工具清单和自身详情版本；写工具只做发现核对，不调用。历史只读修订可用 `--expect-read-only` 检查 A。
 3. 需要真实写入验收时，先 B 后 C；各用一条标记任务验证现有 Chrome 控件和正式同步文件中的新增、修改和删除，复查两端清理。该步骤不由只读脚本执行。若出现 `write_review_required` 或遗留写锁，不重试上传；关闭该空间的写开关并保留其他空间配置，再按[方案的故障处理](../../docs/specs/FEATURE_SPEC_CLOUD_MCP.md#p2-最小试点同一-drive-同步文件控件零修改)人工核对。
 
+## 写入可观测性
+
+- `task_write_result` 记录已验证、幂等回放或失败。可用字段为试点代号、操作类别、结果、耗时、限定理由和必要的锁龄。开始、完成及重开归为 `update`。不记录任务正文、请求/响应原文、账号、任务或文件 ID、幂等键、摘要、凭据、密文及上游异常详情。
+- `write_review_required` 立即记录 ERROR（`alert=review_required`）。`write_busy` 平时为 INFO；阻塞它的锁或遗留操作记录达到 5 分钟后为 ERROR（`alert=persistent_busy`）。它衡量阻塞记录的年龄，不把不同实例的瞬时并发重试累加成持续故障。
+- 构建后可用 `npm --prefix services/cloud-mcp run locks:scan` 扫描一次。它依赖环境配置的 Firestore 读权限；不要用现网凭据运行本地测试。扫描只读取 A/B/C 锁文档的状态和创建时间，不读取回执、不开 Drive，也不因空间关写而跳过。超过或达到 5 分钟的锁、无效状态/时间分别报告 `stale_write_lock`、`invalid_lock_metadata`；扫描失败报告 `scan_failed` 并返回非零退出码。
+
+经批准上线时，建议以独立 Cloud Run Job 每 5 分钟执行扫描，由 [Cloud Scheduler](https://docs.cloud.google.com/run/docs/execute/jobs-on-schedule) 触发。只授予 Job 所需的 Firestore 读权限。按 [Cloud Run 结构化日志](https://docs.cloud.google.com/run/docs/logging) 配置告警过滤：服务的 `jsonPayload.event="task_write_result"` 且 `jsonPayload.alert` 为 `review_required` 或 `persistent_busy`；扫描 Job 的 `jsonPayload.event="write_lock_alert"`，以及 ERROR 的 `write_lock_scan`。按试点空间和事件归并重复通知。没有请求时仍由 Job 检测遗留锁；应用服务不依赖空闲容器的定时器。本轮未配置 Job、定时器或云告警策略。告警只用于人工核对，不自动解锁或重传。
+
 ## P1 测试环境联调
 
 将 `services/cloud-mcp` 单独作为 Cloud Run 构建上下文。Dockerfile 以 Node 22 构建并运行服务，运行容器使用非 root 用户。上传前在服务目录执行 `gcloud meta list-files-for-upload` 并核对清单。`.gcloudignore` 和 `.dockerignore` 只包含构建配置、依赖锁文件及源码。
