@@ -107,9 +107,9 @@ async function serveMcp(req: IncomingMessage, res: ServerResponse, { queries, wr
     }
     const body = await readJson(req);
     const server = new McpServer({ name: 'timewhere-cloud-mcp', version: '0.1.0' });
-    const enabled = writes && await writes.available(caller);
-    registerReadTools(server, queries, caller, enabled ? id => id === 'pilot-a' : false);
-    if (enabled) registerWriteTools(server, writes, caller);
+    const writableSpace = await writes?.availableSpace(caller);
+    registerReadTools(server, queries, caller, id => id === writableSpace);
+    if (writes && writableSpace) registerWriteTools(server, writes, caller);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once('close', () => { void server.close().catch(() => {}); });
     await server.connect(transport);

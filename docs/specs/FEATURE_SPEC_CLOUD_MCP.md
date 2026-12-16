@@ -4,7 +4,7 @@
 | --- | --- |
 | 编号 | SPEC-CLOUD-MCP-001 |
 | 日期 | 2026-12-14 |
-| 状态 | P0/P1 只读能力已验证。P2 已部署并完成试点 A 的单任务双向同步及清理验收；B/C 仍只读。Chrome 自动同步延迟待诊断 |
+| 状态 | P0/P1 只读能力已验证。P2 已启用 A/B/C 逐空间写入；A/B 已验收单任务双向同步及清理，C 已完成权限开通及只读核验。Chrome 自动同步延迟待诊断 |
 | 责任角色 | Product&Project Mg |
 | 依据 | [D-019、D-020、D-035、D-045](../../DECISIONS.md)、[平台边界](../PLATFORM_BOUNDARY.md)、[项目状态](../../PROJECT_MASTER.md) |
 
@@ -14,7 +14,7 @@
 
 - **Chrome 控件和 Windows / macOS Desktop 零改动。** 云端服务直接访问已同步的 Google Drive 文档。继续使用现有客户端版本、权限、本地 IndexedDB、Google Sync v1 协议及文件格式，交付无需客户端升级、打包或重新发布。
 - **云端 MCP 只提供查询。** 首期覆盖数据空间状态、任务列表和详情，以及基于已同步数据计算的 Dashboard、今日、逾期和未来任务。服务端对 Drive 仅发起文件查询和下载。授权连接、时区及访问权限存放在云端服务自己的管理存储。
-- **现有空间默认只读；仅试点 A 开启云端基础 CRUD。** 按到期日查询暂停，Dashboard 和跨账号委托另行排期。目标是即使用户电脑关机，Agent 也能通过云端 MCP 读写。Chrome 控件不改、不打包、不上架、不要求用户升级；不依赖 Desktop。P2 隔离文件实验完成后，经确认仅在试点 A 的正式同步文件上验收一条明确标记的测试任务。
+- **空间默认只读；仅明确获准的 A/B/C 开启云端基础 CRUD。** 按到期日查询暂停，Dashboard 和跨账号委托另行排期。目标是即使用户电脑关机，Agent 也能通过云端 MCP 读写。Chrome 控件不改、不打包、不上架、不要求用户升级；不依赖 Desktop。经确认，A/B 在各自的正式同步文件上各验收一条标记任务；C 只做开通和只读核验。
 
 P0 实测了现有同步文件的访问权限。P1 实现独立只读服务，以模拟 Google 响应验证访问边界。服务端处理真实用户数据、托管 Google 授权凭据及部署需在试点前评审。
 
@@ -97,7 +97,7 @@ OAuth 控制台显示项目为 External + Testing。即时刷新复测已通过�
 | --- | --- | --- |
 | P1 | `timewhere_spaces_list`、`timewhere_space_status` | 返回已授权空间的别名、权限、时区及云端文档状态 |
 | P1 | `timewhere_tasks_list`、`timewhere_task_get` | 查询任务列表和单条详情 |
-| P2 单空间试点 | `timewhere_plans_list`、`timewhere_task_create`、`timewhere_task_update`、`timewhere_task_delete`、`timewhere_task_start`、`timewhere_task_complete`、`timewhere_task_reopen` | 仅试点 A；复用 P1 列表和详情 |
+| P2 逐空间试点 | `timewhere_plans_list`、`timewhere_task_create`、`timewhere_task_update`、`timewhere_task_delete`、`timewhere_task_start`、`timewhere_task_complete`、`timewhere_task_reopen` | 仅获准试点的自有空间；复用 P1 列表和详情 |
 | 暂缓 | `timewhere_dashboard_current`、`timewhere_tasks_today`、`timewhere_tasks_overdue`、`timewhere_tasks_upcoming` | 计算 Dashboard 或按截止日查询 |
 
 列表保留 `progress`、`date_from`、`date_to`、`plan_id`、`source`、`limit`，增加不透明游标。默认 20 条，每页最多 200 条。按截止日、标题、ID 稳定排序，游标绑定空间、过滤条件及文档版本。翻页期间版本变化返回 `stale_cursor`，要求从第一页重新查询。
@@ -266,9 +266,9 @@ gcloud run services update-traffic timewhere-mcp-issuer --project=timewhere --re
 
 ### P2 最小试点：同一 Drive 同步文件，控件零修改
 
-独立试用空间方案已取消，因为无法将写入结果同步回现有控件。经批准，试点版通过云端直写试点 A 的现有 v1 文件，接受控件最后一次读取与整文件上传之间的残余覆盖风险，不改 Chrome 或 Desktop，不迁移数据。B/C 继续只读。
+独立试用空间方案已取消，因为无法将写入结果同步回现有控件。经批准，试点版先在 A 的现有 v1 文件上启用直写，随后按空间扩围至 B/C。继续接受控件最后一次读取与整文件上传之间的残余覆盖风险，不改 Chrome 或 Desktop，不迁移数据。
 
-- **权限和开关。** `TIMEWHERE_PILOT_A_WRITE=1` 才启用后端写工具，并由运维提供 `TIMEWHERE_PILOT_A_WRITE_SUBJECT` 和 `TIMEWHERE_PILOT_A_WRITE_FILE_ID`。要求现有 Codex 访问令牌、本地空间授权、试点 A、Google 绑定身份及固定文件 ID 全部匹配，不采用客户端传入的账号或文件 ID。身份供应端保持不变，不给其他空间或管理客户端开放写入。
+- **权限和开关。** 每个试点使用独立的 `TIMEWHERE_PILOT_<A|B|C>_WRITE` 开关、`_WRITE_SUBJECT` 和 `_WRITE_FILE_ID` 配置，缺省关闭，A 的原配置兼容。要求现有 Codex 访问令牌、本地空间授权、指定空间、Google 绑定身份及固定文件 ID 全部匹配；不采用客户端传入的账号或文件 ID，拒绝重复主体或文件绑定。身份供应端保持不变，不给非试点空间、跨空间请求或管理客户端开放写入。
 - **最小工具集。** 列出 Plan/Bucket/Label，创建手工任务，修改标题、截止日期或进度，开始、完成、重开及单条确认删除。仅允许 ManageBac 修改进度，不开放来源事实或删除。任务以外数据保持原值，Task 和删除标记使用现有 v1 结构。现有控件下次正常同步时才有机会收到更新；不承诺实时或无冲突。
 - **写保护。** Firestore 事务持久化空间锁和幂等回执。修改和删除要求读取时的快照摘要。写入前比较 Drive 正文修订和校验值，单次上传后按字节回读；恢复信息用 KMS 加密，只保留目标任务所需差异或删除标记，不持久化整份文件。不将版本检查描述为原子条件，也不缓存或自动回写历史修订。幂等回执表示当时已验证，不保证之后未被旧控件覆盖。
 - **故障处理。** 上传未核实、回读不一致或回执提交失败时保留写锁，返回 `write_review_required`，停止进一步写入；进程若在准备阶段中止，也可能留下 `write_busy`。不按时间自动抢锁。现场先关闭写开关并确认无正在提交的实例，再由运维核对 `timewhereMcpWriteLocks` 的状态及关联操作、Drive 当前和可读历史版本，明确是否已提交后再受控修复回执或解除锁；不得因为超时直接重发。正式试点前明确操作记录的访问与保留责任。
@@ -286,6 +286,25 @@ gcloud run services update-traffic timewhere-mcp-issuer --project=timewhere --re
 | MCP → Chrome 删除与清理 | MCP 删除测试任务，回读返回 `task_not_found`；用户手动同步并刷新 Planner 后确认任务不再显示。12-17 00:58:20 从正式 Drive 复查同一 ID 仍为 `task_not_found`，当时快照更新时间为 00:57:18，晚于原删除。这次复查未发现复活，不保证未来任何旧快照都不会复活任务 |
 
 结论：单任务双向同步及两端清理通过（控件显示采用用户手动证据）；没有验证控件侧新增或删除回流、自动同步时延或高并发。
+
+#### 试点 B 正式双向同步与清理验收
+
+2026-12-17（北京时间）。`timewhere / asia-east1` 的 MCP 修订 `timewhere-cloud-mcp-crud-b-20261217` 接管 100% 流量。回滚点为 `timewhere-cloud-mcp-crud-a-20261216`。仅新增 B 的写入配置，A 维持原状，C 当时仍只读。B 的独立 Codex 会话开启前验收 4 个只读工具，开启后验收 5 个只读工具和 6 个写工具；均只能读取自己的空间，跨空间读取被拒绝。
+
+| 验收 | 结果 |
+| --- | --- |
+| MCP → Chrome 新增 | 在 B 的正式同步文件创建并回读一条标记任务；用户在现有控件找到同一条任务 |
+| Chrome → MCP 修改 | 用户在控件改标题并手动同步；B 的独立 Codex 会话按原任务 ID 回读到该标题 |
+| MCP → Chrome 修改 | MCP 再改同一条任务并回读验证；用户手动同步并刷新后在控件看到新标题 |
+| MCP → Chrome 删除与清理 | MCP 删除同一条任务并回读 `task_not_found`；用户同步并刷新后确认控件不再显示。随后通过 B 的独立会话从正式 Drive 复查同一 ID，仍为 `task_not_found`，未发现复活 |
+
+结论：B 的单任务双向同步及两端清理通过；控件显示采用用户手动证据。不把手动同步结果计为自动同步验收。
+
+#### 试点 C 写权限开通与只读核验
+
+2026-12-17（北京时间）。开通前核对 C 的所有者、Google 主体、Drive 文件绑定及无遗留写锁，在 C 的独立 Codex 会话发现 4 个只读工具、可读自有空间，跨空间拒绝。MCP 修订 `timewhere-cloud-mcp-crud-c-20261217` 沿用 B 修订的镜像，仅增加 C 的写入配置，核对后接管 100% 流量；A/B 配置不变，回滚点为 `timewhere-cloud-mcp-crud-b-20261217`。两次扩围均未重部署授权服务、修改控件或 Desktop，也未切换全局 A 会话。
+
+切流后，C 的独立 Codex 会话只列出自有空间，状态、任务列表、详情及写入所需快照版本可读；发现 5 个只读工具及 6 个写工具，向 A/B 发出的跨空间读取均被拒绝。C 开通验收没有调用写工具、建测试任务、写入 Drive 或触发 Chrome 同步，不记为 C 已实测写入。
 
 #### Chrome 自动同步观察（待诊断）
 

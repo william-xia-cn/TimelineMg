@@ -9,6 +9,7 @@ import type { Firestore } from '@google-cloud/firestore';
 import { Connections } from '../src/connection.js';
 import { Google } from '../src/google.js';
 import { CODEX_CLIENT, MANAGE_CLIENT, pilotSubject } from '../src/issuer.js';
+import { pilotWriteGrants } from '../src/pilot-write-config.js';
 import { createCloudMcp } from '../src/server.js';
 import { TaskWrites } from '../src/task-writes.js';
 import { Queries, snapshotDigest } from '../src/tasks.js';
@@ -73,16 +74,28 @@ function setup() {
     const store: Store = { getSpace: async id => spaces.get(id) ?? null, listOwnedSpaces: async subject =>
         [...spaces.values()].filter(space => space.ownerSubject === subject), saveAttempt: unused,
         consumeAttempt: unused, connect: unused, disconnect: unused };
-    const vault: CredentialVault = { encrypt: async () => 'sealed-synthetic', decrypt: async () => 'fixture' };
-    const transport = { bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, onVersion: () => {},
-        onUpload: (): void | Promise<void> => {} };
+    const vault: CredentialVault = { encrypt: async () => 'sealed-synthetic', decrypt: async spaceId => spaceId };
+    const transports = new Map(['a', 'b', 'c'].map(suffix => [suffix, {
+        bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, onVersion: () => {},
+        onUpload: (): void | Promise<void> => {}, listedId: 'fixture-file-' + suffix
+    }]));
+    let driveCalls = 0;
     const google = new Google({ clientId: 'fixture', clientSecret: 'fixture', redirectUri: 'https://example.invalid',
         fetch: async (input, init) => {
             const url = new URL(String(input)), method = init?.method;
-            const file = 'fixture-file-a';
-            if (url.hostname === 'oauth2.googleapis.com') return Response.json({ access_token: 'test-access' });
+            driveCalls++;
+            if (url.hostname === 'oauth2.googleapis.com') {
+                const spaceId = new URLSearchParams(init?.body as URLSearchParams).get('refresh_token');
+                assert.match(spaceId ?? '', /^pilot-[abc]$/);
+                return Response.json({ access_token: 'test-access-' + spaceId!.slice(-1) });
+            }
             assert.equal(url.hostname, 'www.googleapis.com');
-            if (url.pathname === '/drive/v3/files' && method === 'GET') return Response.json({ files: [{ id: file, name: 'timewhere-sync-v1.json' }] });
+            const suffix = /^Bearer test-access-([abc])$/.exec(new Headers(init?.headers).get('Authorization') ?? '')?.[1];
+            assert.ok(suffix);
+            const file = 'fixture-file-' + suffix, transport = transports.get(suffix)!;
+            if (url.pathname === '/drive/v3/files' && method === 'GET') {
+                return Response.json({ files: [{ id: transport.listedId, name: 'timewhere-sync-v1.json' }] });
+            }
             if (url.pathname === '/drive/v3/files/' + file && method === 'GET') {
                 if (url.searchParams.get('alt') === 'media') return new Response(new Uint8Array(transport.bytes));
                 transport.onVersion();
@@ -99,8 +112,14 @@ function setup() {
             await transport.onUpload();
             return Response.json({ id: file });
         } });
-    const writer = () => new TaskWrites({ subject: a.subject, fileId: 'fixture-file-a' }, store, google, vault, new FirestoreWriteJournal(db));
-    return { a, b, c, docs, writer, transport, spaces, google, vault, store };
+    const writer = (enabled = ['a']) => {
+        const env = Object.fromEntries(enabled.flatMap(suffix => {
+            const key = 'TIMEWHERE_PILOT_' + suffix.toUpperCase() + '_WRITE';
+            return [[key, '1'], [key + '_SUBJECT', pilotSubject('fixture-' + suffix)], [key + '_FILE_ID', 'fixture-file-' + suffix]];
+        }));
+        return new TaskWrites(pilotWriteGrants(env), store, google, vault, new FirestoreWriteJournal(db));
+    };
+    return { a, b, c, docs, writer, transport: transports.get('a')!, transports, spaces, google, vault, store, driveCalls: () => driveCalls };
 }
 const data = { space_id: 'pilot-a', plan_id: 1, title: 'New', idempotency_key: 'create' };
 const create = { kind: 'create', input: data } as const;
@@ -211,4 +230,124 @@ test('pre-upload version and identity checks reject conflicts; ManageBac permits
     s.spaces.get('pilot-a')!.binding!.fileId = 'other';
     await assert.rejects(writer.execute(s.a, create), reason('access_denied'));
     assert.equal(s.transport.writes, 1);
+});
+
+test('write configuration keeps legacy A, defaults B/C to read-only, and rejects bad or duplicate pins', () => {
+    const env = { TIMEWHERE_PILOT_A_WRITE: '1', TIMEWHERE_PILOT_A_WRITE_SUBJECT: pilotSubject('fixture-a'),
+        TIMEWHERE_PILOT_A_WRITE_FILE_ID: 'fixture-file-a', TIMEWHERE_PILOT_B_WRITE: '0' };
+    assert.deepEqual([...pilotWriteGrants(env)], [['pilot-a', { subject: pilotSubject('fixture-a'), fileId: 'fixture-file-a' }]]);
+    assert.equal(pilotWriteGrants({ TIMEWHERE_PILOT_C_WRITE_SUBJECT: pilotSubject('fixture-c') }).size, 0);
+    assert.throws(() => pilotWriteGrants({ ...env, TIMEWHERE_PILOT_B_WRITE: 'true' }), /switch/);
+    assert.throws(() => pilotWriteGrants({ ...env, TIMEWHERE_PILOT_B_WRITE: '1' }), /binding/);
+    const both = { ...env, TIMEWHERE_PILOT_B_WRITE: '1', TIMEWHERE_PILOT_B_WRITE_SUBJECT: pilotSubject('fixture-b'),
+        TIMEWHERE_PILOT_B_WRITE_FILE_ID: 'fixture-file-b' };
+    assert.deepEqual([...pilotWriteGrants(both).keys()], ['pilot-a', 'pilot-b']);
+    assert.throws(() => pilotWriteGrants({ ...both, TIMEWHERE_PILOT_B_WRITE_SUBJECT: env.TIMEWHERE_PILOT_A_WRITE_SUBJECT }), /duplicate/);
+    assert.throws(() => pilotWriteGrants({ ...both, TIMEWHERE_PILOT_B_WRITE_FILE_ID: env.TIMEWHERE_PILOT_A_WRITE_FILE_ID }), /duplicate/);
+    assert.throws(() => pilotWriteGrants({ ...both, TIMEWHERE_PILOT_B_WRITE_FILE_ID: '../fixture-file-b' }), /binding/);
+});
+
+test('HTTP catalog and version metadata belong only to the enabled owner, including after one space is disabled', async t => {
+    const s = setup();
+    const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
+    const options = { origin: 'http://127.0.0.1', issuer: 'https://fixture.invalid', queries,
+        connections: new Connections(s.store, s.google, s.vault), store: s.store, writes: s.writer(['a', 'b']),
+        verify: async (token: string) => ({ a: s.a, b: s.b, c: s.c })[token] ?? null };
+    const http = createCloudMcp(options);
+    http.listen(0, '127.0.0.1');
+    await once(http, 'listening');
+    t.after(() => { http.closeAllConnections(); http.close(); });
+    const port = (http.address() as { port: number }).port;
+    async function check(suffix: string, writable: boolean) {
+        const client = new Client({ name: 'fixture', version: '1' });
+        await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`),
+            { requestInit: { headers: { Authorization: 'Bearer ' + suffix } } }));
+        try {
+            const tools = (await client.listTools()).tools.map(tool => tool.name);
+            assert.equal(tools.length, writable ? 11 : 4);
+            const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+            const response = await call('timewhere_task_get', { space_id: 'pilot-' + suffix, task_id: 'mb' });
+            assert.notEqual(response.isError, true);
+            const detail = response.structuredContent as Record<string, unknown> | undefined;
+            assert.equal(typeof detail?.snapshot_version, writable ? 'string' : 'undefined');
+            if (writable) {
+                const denied = await call('timewhere_task_create', { ...data, space_id: suffix === 'a' ? 'pilot-b' : 'pilot-a' });
+                assert.deepEqual(denied.structuredContent, { status: 'error', reason: 'access_denied' });
+            }
+        } finally { await client.close(); }
+    }
+    await check('a', true);
+    await check('b', true);
+    await check('c', false);
+    options.writes = s.writer(['a', 'c']);
+    await check('a', true);
+    await check('b', false);
+    await check('c', true);
+    assert.ok([...s.transports.values()].every(drive => drive.writes === 0));
+});
+
+test('pins reject wrong owners, files, and missing grants before Drive; file changes cannot reach PATCH', async () => {
+    const s = setup();
+    const writer = s.writer(['a', 'b', 'c']);
+    const bindings = s.spaces.get('pilot-b')!;
+    const command = { ...create, input: { ...data, space_id: 'pilot-b' } };
+    const initial = s.driveCalls();
+    await assert.rejects(writer.execute(s.a, command), reason('access_denied'));
+    await assert.rejects(writer.plans(s.c, 'pilot-b'), reason('access_denied'));
+    const original = bindings.binding!;
+    for (const binding of [undefined, { ...original, fileId: 'fixture-file-a' },
+        { ...original, googleSubject: 'fixture-c' }]) {
+        bindings.binding = binding;
+        assert.equal(await writer.availableSpace(s.b), undefined);
+        await assert.rejects(writer.execute(s.b, command), reason('access_denied'));
+    }
+    bindings.binding = original;
+    const grants = bindings.grants;
+    bindings.grants = [];
+    await assert.rejects(writer.execute(s.b, command), reason('access_denied'));
+    bindings.grants = grants;
+    assert.equal(s.driveCalls(), initial);
+    s.transports.get('b')!.listedId = 'fixture-file-a';
+    await assert.rejects(writer.execute(s.b, command), reason('sync_document_binding_changed'));
+    assert.ok([...s.transports.values()].every(drive => drive.writes === 0));
+});
+
+test('unverified B upload blocks only B; A and C keep writing and replay independently', async () => {
+    const s = setup();
+    const writer = () => s.writer(['a', 'b', 'c']);
+    const b = { ...create, input: { ...data, space_id: 'pilot-b' } };
+    const c = { ...create, input: { ...data, space_id: 'pilot-c' } };
+    s.transports.get('b')!.onUpload = () => { throw Error('response lost'); };
+    await assert.rejects(writer().execute(s.b, b), reason('write_review_required'));
+    const [receiptA, receiptC] = await Promise.all([writer().execute(s.a, create), writer().execute(s.c, c)]);
+    assert.ok(receiptA.task_id !== receiptC.task_id);
+    assert.equal((await writer().execute(s.a, create)).task_id, receiptA.task_id);
+    assert.equal((await writer().execute(s.c, c)).task_id, receiptC.task_id);
+    await assert.rejects(writer().execute(s.b, b), reason('write_review_required'));
+    assert.equal(s.docs.get('timewhereMcpWriteLocks/pilot-b')?.status, 'pending');
+    assert.ok([...s.transports.values()].every(drive => drive.writes === 1));
+});
+
+test('newly enabled B and C can each create, update and delete only in their own bound document', async () => {
+    const s = setup();
+    const writer = s.writer(['a', 'b', 'c']);
+    const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
+    for (const suffix of ['b', 'c'] as const) {
+        const caller = s[suffix];
+        const space_id = 'pilot-' + suffix;
+        const added = await writer.execute(caller, { kind: 'create', input: { ...data, space_id } });
+        const target = { space_id, task_id: added.task_id };
+        assert.equal((await queries.get(caller, target)).task.title, data.title);
+        const updated = await writer.execute(caller, { kind: 'update', input: { ...target,
+            expected_snapshot_version: added.snapshot_version, idempotency_key: 'update', patch: { progress: 'completed' } } });
+        assert.equal((await queries.get(caller, target)).task.progress, 'completed');
+        await writer.execute(caller, { kind: 'delete', input: { ...target, expected_snapshot_version: updated.snapshot_version,
+            idempotency_key: 'delete', user_confirmed: true } });
+        await assert.rejects(queries.get(caller, target), reason('task_not_found'));
+        const own = s.transports.get(suffix)!;
+        assert.equal(own.writes, 3);
+        assert.ok(Object.hasOwn(JSON.parse(own.bytes.toString()).tombstones, 'tasks:' + added.task_id));
+    }
+    assert.equal(s.transport.writes, 0);
+    assert.deepEqual(JSON.parse(s.transport.bytes.toString()), fixture());
 });

@@ -68,7 +68,7 @@ gcloud run services update timewhere-cloud-mcp --project=timewhere --region=asia
 gcloud run services update timewhere-mcp-issuer --project=timewhere --region=asia-east1 --image=$image
 ```
 
-4. 用 `gcloud run services describe <service> --project=timewhere --region=asia-east1 --format="table(status.traffic.revisionName,status.traffic.percent)"` 核对流量。运行 OAuth 预检，并确认未授权访问 `/mcp` 返回 HTTP 401。在已有授权的 A、B、C 会话分别运行 Codex 验收脚本；A 可用 `node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-a --global`，B/C 用各自已有的独立 `CODEX_HOME`，运行 `node services/cloud-mcp/test/codex-pilot-smoke.mjs <pilot-b-or-pilot-c>`。默认只输出通过状态，不需要重新撤权，不向 Drive 写数据。
+4. 用 `gcloud run services describe <service> --project=timewhere --region=asia-east1 --format="table(status.traffic.revisionName,status.traffic.percent)"` 核对流量。运行 OAuth 预检，并确认未授权访问 `/mcp` 返回 HTTP 401。验收脚本的运行方式与权限预期见[逐空间写权限验收](#逐空间写权限验收)。默认只输出通过状态，不需要重新撤权，不向 Drive 写数据。
 
 **回滚。** 如果 OAuth 预检失败、未授权请求不是 401，或出现串号，暂停联调；按部署前记录把两个服务的流量恢复到匹配的已知可用修订。以下是上一个仅支持 A/B 的基线示例，不是无影响的回滚。回滚后 C 不能新登录或重新绑定，但已签发给 C 的访问令牌可能仍然可用，不要把回滚当成撤权。旧修订恢复流量不会删除已有空间或撤销 Google 授权；如要立即停用某个账号，应走单独授权撤销流程。[Cloud Run 回滚与流量切换](https://docs.cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration)
 
@@ -78,6 +78,14 @@ gcloud run services update-traffic timewhere-cloud-mcp --project=timewhere --reg
 ```
 
 回滚后重新检查流量、OAuth 元数据、401 和仍受支持账号的只读隔离。不删除 Firestore、KMS、Secret 或 Drive 文件。回到更新版时显式把两个服务的流量指向已审核的新修订，避免只更新镜像但流量仍固定在旧修订。
+
+## 逐空间写权限验收
+
+逐空间扩围须另行批准。只修改 MCP 查询服务，不调整 issuer 或 OAuth scopes。每个空间使用独立的 `TIMEWHERE_PILOT_<A|B|C>_WRITE`、`_WRITE_SUBJECT`、`_WRITE_FILE_ID`。开关缺省或为 `0` 时只读；启用必须为 `1`，且账号和文件不得在已启用配置中重复。A 保留现有配置；B/C 绑定值由运维从各自已验证的空间取得，不存入仓库。写入前校验当前主体、Codex 客户端、现有读授权、Google 主体和绑定文件。
+
+1. 本地先跑 `npm --prefix services/cloud-mcp test` 和 `node --test services/cloud-mcp/test/pilot-smoke-contract.test.mjs`。真实账号的验收留到部署确认后。
+2. A 用既有会话运行 `node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-a --global --expect-write`，不重新登录。B/C 分别在已存在的独立 `CODEX_HOME` 下运行，不改全局 A。例：`node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-b --expect-read-only`；经批准开启 B 后改用 `--expect-write`，C 仍为 `--expect-read-only`。C 获准后同样执行。脚本验证授权空间、跨空间读拒绝、工具清单和自身详情版本；写工具只做发现核对，不调用。历史只读修订可用 `--expect-read-only` 检查 A。
+3. 需要真实写入验收时，先 B 后 C；各用一条标记任务验证现有 Chrome 控件和正式同步文件中的新增、修改和删除，复查两端清理。该步骤不由只读脚本执行。若出现 `write_review_required` 或遗留写锁，不重试上传；关闭该空间的写开关并保留其他空间配置，再按[方案的故障处理](../../docs/specs/FEATURE_SPEC_CLOUD_MCP.md#p2-最小试点同一-drive-同步文件控件零修改)人工核对。
 
 ## P1 测试环境联调
 

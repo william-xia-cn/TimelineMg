@@ -1,17 +1,33 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { checkCatalog, checkSnapshotVersion, readOnlyCall } from './pilot-smoke-contract.mjs';
 
 const endpoint = 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app/mcp';
-const expected = ['timewhere_space_status', 'timewhere_spaces_list', 'timewhere_task_get', 'timewhere_tasks_list'];
 const own = process.argv[2];
 const revoked = process.argv.includes('revoked');
 const freshLogin = process.argv.includes('--login');
 const globalRegistration = process.argv.includes('--global');
 const listUnfinished = process.argv.includes('--list-unfinished');
 const pilots = ['pilot-a', 'pilot-b', 'pilot-c'];
+const modes = process.argv.slice(3).filter(arg => arg.startsWith('--expect-'));
+assert.ok(modes.length <= 1 && modes.every(mode => ['--expect-read-only', '--expect-write'].includes(mode)));
+const writable = modes[0] ? modes[0] === '--expect-write' : own === 'pilot-a' && !revoked;
 assert.ok(pilots.includes(own) && (globalRegistration ? own === 'pilot-a' : process.env.CODEX_HOME));
 assert.ok(!(listUnfinished && revoked));
+assert.ok(!(freshLogin && revoked));
+if (!globalRegistration) {
+    const canonical = path => {
+        const full = existsSync(path) ? realpathSync(path) : resolve(path);
+        return process.platform === 'win32' ? full.toLowerCase() : full;
+    };
+    assert.ok(existsSync(process.env.CODEX_HOME), 'Independent CODEX_HOME must exist');
+    assert.ok([homedir(), process.env.USERPROFILE, process.env.HOME].filter(Boolean).every(home =>
+        canonical(process.env.CODEX_HOME) !== canonical(join(home, '.codex'))), 'Use an independent CODEX_HOME');
+}
 const server = globalRegistration ? 'timewhere_cloud_mcp'
     : own === 'pilot-a' ? 'timewhere_cloud_pilot' : 'timewhere_cloud_pilot_' + own.slice(-1);
 const prefix = `mcp_servers.${server}`;
@@ -87,9 +103,8 @@ try {
             ? registration.authStatus : 'unknown';
         console.error(JSON.stringify({ pilot: own, auth, tools: 0 }));
     }
-    assert.deepEqual(Object.keys(registration.tools ?? {}).sort(), expected);
-    assert.ok(Object.values(registration.tools ?? {}).every(tool => tool.annotations?.readOnlyHint === true));
-    const call = (tool, args = {}) => rpc('mcpServer/tool/call', { threadId, server, tool, arguments: args });
+    const toolCounts = checkCatalog(registration.tools ?? {}, writable);
+    const call = readOnlyCall((tool, args) => rpc('mcpServer/tool/call', { threadId, server, tool, arguments: args }));
     phase = 'space_list';
     const listing = await call('timewhere_spaces_list');
     assert.equal(Boolean(listing.isError), false);
@@ -100,11 +115,19 @@ try {
     assert.deepEqual(visible, [own]);
     phase = 'cross_space';
     for (const other of otherSpaces) {
-        for (const tool of ['timewhere_space_status', 'timewhere_tasks_list', 'timewhere_task_get']) {
+        for (const tool of ['timewhere_space_status', 'timewhere_tasks_list', 'timewhere_task_get',
+            ...(writable ? ['timewhere_plans_list'] : [])]) {
             const result = await call(tool, { space_id: other, ...(tool === 'timewhere_task_get' ? { task_id: 'isolation-probe' } : {}) });
             assert.equal(result.isError, true);
             assert.equal(payload(result).reason, 'access_denied');
         }
+    }
+    if (writable && !revoked) {
+        phase = 'plans';
+        const plans = await call('timewhere_plans_list', { space_id: own });
+        assert.equal(Boolean(plans.isError), false);
+        assert.equal(payload(plans).space_id, own);
+        assert.ok(Array.isArray(payload(plans).plans));
     }
     if (listUnfinished) {
         phase = 'unfinished_tasks';
@@ -151,10 +174,11 @@ try {
             const result = await call('timewhere_task_get', { space_id: own, task_id: rows[0].id });
             assert.equal(Boolean(result.isError), false);
             assert.equal(payload(result).task.id, rows[0].id);
+            checkSnapshotVersion(payload(result), writable);
             detail = true;
         }
     }
-    console.log(JSON.stringify({ pilot: own, client: 'codex_app_server', readOnlyTools: expected.length,
+    console.log(JSON.stringify({ pilot: own, client: 'codex_app_server', ...toolCounts,
         crossSpaceDenied: true, driveReadable: !revoked, taskDetailChecked: detail, reauthorizationRequired: revoked }));
     }
 } catch (error) {

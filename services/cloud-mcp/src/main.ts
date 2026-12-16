@@ -7,6 +7,7 @@ import { createCloudMcp } from './server.js';
 import { FirestoreStore, KmsVault } from './store.js';
 import { Queries } from './tasks.js';
 import { pilotConnection } from './pilot-connect.js';
+import { pilotWriteGrants } from './pilot-write-config.js';
 import { TaskWrites } from './task-writes.js';
 import { FirestoreWriteJournal } from './write-journal.js';
 
@@ -46,16 +47,8 @@ const google = new Google({
 });
 const verify = jwtVerifier({ issuer, jwksUrl: jwks.href, audience: `${origin}/mcp` });
 const connections = new Connections(store, google, vault);
-const enableWrites = process.env.TIMEWHERE_PILOT_A_WRITE === '1';
-let writes: TaskWrites | undefined;
-if (enableWrites) {
-    const subject = required('TIMEWHERE_PILOT_A_WRITE_SUBJECT');
-    const fileId = required('TIMEWHERE_PILOT_A_WRITE_FILE_ID');
-    if (!/^google:[A-Za-z0-9_-]{43}$/.test(subject) || !/^[A-Za-z0-9_-]{1,200}$/.test(fileId)) {
-        throw new Error('Invalid pilot A write pin');
-    }
-    writes = new TaskWrites({ subject, fileId }, store, google, vault, new FirestoreWriteJournal(db));
-}
+const writeGrants = pilotWriteGrants(process.env);
+const writes = writeGrants.size ? new TaskWrites(writeGrants, store, google, vault, new FirestoreWriteJournal(db)) : undefined;
 const server = createCloudMcp({
     origin, issuer, verify,
     queries: new Queries(store, google, vault, cursorKey),

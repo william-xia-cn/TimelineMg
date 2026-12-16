@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Google } from './google.js';
 import { pilotSubject, CODEX_CLIENT } from './issuer.js';
+import type { PilotWriteGrant } from './pilot-write-config.js';
 import { detailInput, snapshotDigest, spaceInput } from './tasks.js';
 import { requireSpace, ServiceError, type Caller, type CredentialVault, type Space, type Store } from './types.js';
 import type { WriteJournal } from './write-journal.js';
@@ -115,33 +116,37 @@ function assertWritable(record: Record<string, unknown>, progressOnly: boolean) 
 }
 
 export class TaskWrites {
-    constructor(private readonly pilot: { subject: string; fileId: string }, private readonly store: Store,
+    constructor(private readonly grants: ReadonlyMap<string, PilotWriteGrant>, private readonly store: Store,
         private readonly google: Pick<Google, 'refresh' | 'findSyncFile' | 'downloadSyncFile' | 'syncFileContent' | 'replaceBoundSyncFile'>,
         private readonly vault: CredentialVault, private readonly journal: WriteJournal,
         private readonly now = () => new Date().toISOString()) {}
 
-    private authorize(caller: Caller, space: Space | null) {
+    private async authorize(caller: Caller, id: string) {
+        const pin = this.grants.get(id);
+        if (caller.clientId !== CODEX_CLIENT || !pin || pin.subject !== caller.subject) throw new ServiceError('access_denied');
+        const space: Space | null = await this.store.getSpace(id);
         const granted = requireSpace(space, caller, 'tasks.read');
         const binding = granted.binding;
-        if (caller.clientId !== CODEX_CLIENT || caller.subject !== this.pilot.subject || granted.id !== 'pilot-a' ||
-            !binding || binding.fileId !== this.pilot.fileId || pilotSubject(binding.googleSubject) !== caller.subject ||
+        if (granted.id !== id || !binding || binding.fileId !== pin.fileId || pilotSubject(binding.googleSubject) !== caller.subject ||
             binding.googleSubject !== granted.googleSubject) throw new ServiceError('access_denied');
         return { space: granted, binding };
     }
 
-    async available(caller: Caller) {
-        if (caller.clientId !== CODEX_CLIENT || caller.subject !== this.pilot.subject) return false;
-        try { this.authorize(caller, await this.store.getSpace('pilot-a')); return true; }
-        catch (error) { if (error instanceof ServiceError && error.reason === 'access_denied') return false; throw error; }
+    async availableSpace(caller: Caller): Promise<string | undefined> {
+        if (caller.clientId !== CODEX_CLIENT) return;
+        for (const [id, pin] of this.grants) {
+            if (pin.subject !== caller.subject) continue;
+            try { await this.authorize(caller, id); return id; }
+            catch (error) { if (!(error instanceof ServiceError && error.reason === 'access_denied')) throw error; }
+        }
     }
 
     async plans(caller: Caller, spaceId: string) {
-        if (spaceId !== 'pilot-a') throw new ServiceError('access_denied');
-        const { space, binding } = this.authorize(caller, await this.store.getSpace(spaceId));
+        const { space, binding } = await this.authorize(caller, spaceId);
         const access = await this.google.refresh(await this.vault.decrypt(spaceId, binding.encryptedRefreshToken));
         if ((await this.google.findSyncFile(access)).id !== binding.fileId) throw new ServiceError('sync_document_binding_changed');
         const doc = decode(await this.google.downloadSyncFile(binding.fileId, access));
-        const current = this.authorize(caller, await this.store.getSpace(spaceId));
+        const current = await this.authorize(caller, spaceId);
         if (current.space.generation !== space.generation) throw new ServiceError('connection_changed');
         function items(table: string) {
             return Object.keys(doc.entities).filter(key => key.startsWith(table + ':') && !Object.hasOwn(doc.tombstones, key))
@@ -156,8 +161,7 @@ export class TaskWrites {
 
     async execute(caller: Caller, command: Command) {
         const spaceId = command.input.space_id;
-        if (spaceId !== 'pilot-a') throw new ServiceError('access_denied');
-        const { space, binding } = this.authorize(caller, await this.store.getSpace(spaceId));
+        const { space, binding } = await this.authorize(caller, spaceId);
         const key = snapshotDigest(stableJson([caller.subject, caller.clientId, space.generation, binding.fileId, command.input.idempotency_key]));
         const replay = await this.journal.acquire(spaceId, key, snapshotDigest(stableJson(command)));
         if (replay) return { ...replay, replayed: true };
@@ -179,7 +183,7 @@ export class TaskWrites {
             pending = true;
             await this.journal.prepare(spaceId, key, { before, after, recovery: encrypted });
             try {
-                const current = this.authorize(caller, await this.store.getSpace(spaceId));
+                const current = await this.authorize(caller, spaceId);
                 if (current.space.generation !== space.generation) throw new ServiceError('connection_changed');
                 const head = await this.google.syncFileContent(binding.fileId, access);
                 if (head.revision !== base.revision || head.checksum !== base.checksum) throw new ServiceError('snapshot_conflict');
