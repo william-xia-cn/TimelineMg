@@ -275,6 +275,8 @@ test('real MCP client discovers only read tools and cannot cross spaces or pass 
         assert.deepEqual(visible.map((space: Space) => (space as unknown as {space_id: string}).space_id), ['a']);
         errorIs(await call(client, 'timewhere_space_status', { space_id: 'b' }), 'access_denied');
         assert.equal((await call(client, 'timewhere_tasks_list', { space_id: 'a', file_id: 'foreign' })).isError, true);
+        assert.equal((await call(client, 'timewhere_task_create', { space_id: 'a', title: 'No write' })).isError, true);
+        assert.equal((await call(client, 'timewhere_task_update', { space_id: 'a', task_id: 'one' })).isError, true);
         assert.equal((await call(client, 'timewhere_task_delete', { space_id: 'a', task_id: 'one' })).isError, true);
         assert.equal(requests.length, 0);
         const status = resultData(await call(client, 'timewhere_space_status', { space_id: 'a' }));
@@ -304,6 +306,7 @@ test('projects permitted fields, hides notes from restricted clients and ignores
     await withClient(async client => {
         const response = await call(client, 'timewhere_task_get', { space_id: 'a', task_id: 'one' });
         assert.equal(resultData(response).task.notes, record.notes);
+        assert.equal(resultData(response).snapshot_version, undefined);
         assert.deepEqual(resultData(response).task.checklist, [{ id: 'check', title: 'Review', checked: true }]);
         assert.deepEqual(resultData(response).task.labels, [5]);
         errorIs(await call(client, 'timewhere_task_get', { space_id: 'a', task_id: 'deleted' }), 'task_not_found');

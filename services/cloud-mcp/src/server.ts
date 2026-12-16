@@ -6,6 +6,7 @@ import type { VerifyCaller } from './auth.js';
 import { Connections } from './connection.js';
 import { showConnectionPage } from './connection-page.js';
 import { detailInput, listInput, Queries, spaceInput } from './tasks.js';
+import { createTaskInput, deleteTaskInput, patchTaskInput, transitionInput, type TaskWrites } from './task-writes.js';
 import { ServiceError, scopes, type Caller, type Store } from './types.js';
 
 const resourceMetadataPath = '/.well-known/oauth-protected-resource/mcp';
@@ -18,6 +19,7 @@ export interface ServerOptions {
     queries: Queries;
     connections: Connections;
     store: Store;
+    writes?: TaskWrites;
     pilot?: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>;
 }
 
@@ -47,7 +49,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
     }
 }
 
-async function toolResult(run: () => Promise<Record<string, unknown>>) {
+export async function toolResult(run: () => Promise<Record<string, unknown>>) {
     try {
         const value = await run();
         return { content: [{ type: 'text' as const, text: JSON.stringify(value) }], structuredContent: value };
@@ -57,13 +59,8 @@ async function toolResult(run: () => Promise<Record<string, unknown>>) {
     }
 }
 
-async function serveMcp(req: IncomingMessage, res: ServerResponse, queries: Queries, caller: Caller) {
-    if (req.method !== 'POST') {
-        json(res, 405, { reason: 'method_not_allowed' }, { Allow: 'POST' });
-        return;
-    }
-    const body = await readJson(req);
-    const server = new McpServer({ name: 'timewhere-cloud-mcp', version: '0.1.0' });
+export function registerReadTools(server: McpServer, queries: Queries, caller: Caller,
+    includeSnapshotVersion: boolean | ((spaceId: string) => boolean) = false) {
     const hints = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
     server.registerTool('timewhere_spaces_list', {
         description: 'List TimeWhere spaces you can query.', inputSchema: z.strictObject({}), annotations: hints
@@ -76,7 +73,43 @@ async function serveMcp(req: IncomingMessage, res: ServerResponse, queries: Quer
     }, input => toolResult(() => queries.list(caller, input)));
     server.registerTool('timewhere_task_get', {
         description: 'Read one synced TimeWhere task.', inputSchema: detailInput, annotations: hints
-    }, input => toolResult(() => queries.get(caller, input)));
+    }, input => toolResult(() => queries.get(caller, input, typeof includeSnapshotVersion === 'function'
+        ? includeSnapshotVersion(input.space_id) : includeSnapshotVersion)));
+}
+
+function registerWriteTools(server: McpServer, writes: TaskWrites, caller: Caller) {
+    const hints = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true };
+    server.registerTool('timewhere_plans_list', {
+        description: 'List task plans in the authorized pilot space.', inputSchema: spaceInput,
+        annotations: { readOnlyHint: true, openWorldHint: true }
+    }, input => toolResult(() => writes.plans(caller, input.space_id)));
+    server.registerTool('timewhere_task_create', {
+        description: 'Create a manual task in the authorized pilot space.', inputSchema: createTaskInput,
+        annotations: { ...hints, destructiveHint: false }
+    }, input => toolResult(() => writes.execute(caller, { kind: 'create', input })));
+    server.registerTool('timewhere_task_update', {
+        description: 'Update a task using its current snapshot_version.', inputSchema: patchTaskInput, annotations: hints
+    }, input => toolResult(() => writes.execute(caller, { kind: 'update', input })));
+    server.registerTool('timewhere_task_delete', {
+        description: 'Delete a confirmed manual task using its current snapshot_version.', inputSchema: deleteTaskInput, annotations: hints
+    }, input => toolResult(() => writes.execute(caller, { kind: 'delete', input })));
+    for (const [verb, progress] of [['start', 'in_progress'], ['complete', 'completed'], ['reopen', 'not_started']] as const) {
+        server.registerTool('timewhere_task_' + verb, {
+            description: 'Set task progress to ' + progress + '.', inputSchema: transitionInput, annotations: hints
+        }, input => toolResult(() => writes.execute(caller, { kind: 'update', input: { ...input, patch: { progress } } })));
+    }
+}
+
+async function serveMcp(req: IncomingMessage, res: ServerResponse, { queries, writes }: ServerOptions, caller: Caller) {
+    if (req.method !== 'POST') {
+        json(res, 405, { reason: 'method_not_allowed' }, { Allow: 'POST' });
+        return;
+    }
+    const body = await readJson(req);
+    const server = new McpServer({ name: 'timewhere-cloud-mcp', version: '0.1.0' });
+    const enabled = writes && await writes.available(caller);
+    registerReadTools(server, queries, caller, enabled ? id => id === 'pilot-a' : false);
+    if (enabled) registerWriteTools(server, writes, caller);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once('close', () => { void server.close().catch(() => {}); });
     await server.connect(transport);
@@ -133,7 +166,7 @@ export function createCloudMcp(options: ServerOptions) {
                     'WWW-Authenticate': `Bearer error="insufficient_scope", scope="tasks.read", resource_metadata="${metadata}"`
                 });
             }
-            return await serveMcp(req, res, options.queries, caller);
+            return await serveMcp(req, res, options, caller);
         }
         if (req.method !== 'POST') return json(res, 405, { reason: 'method_not_allowed' }, { Allow: 'POST' });
         const input = spaceInput.safeParse(await readJson(req));

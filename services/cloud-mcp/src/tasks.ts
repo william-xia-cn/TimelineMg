@@ -121,11 +121,12 @@ const cursorSchema = z.object({
     document: z.string(),
     offset: z.number().int().positive().safe()
 });
-const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('base64url');
+export const snapshotDigest = (value: string | Buffer) => createHash('sha256').update(value).digest('base64url');
 const cmp = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 export class Queries {
-    constructor(private readonly store: Store, private readonly google: Google, private readonly vault: CredentialVault,
+    constructor(private readonly store: Store,
+        private readonly google: Pick<Google, 'refresh' | 'findSyncFile' | 'downloadSyncFile'>, private readonly vault: CredentialVault,
         private readonly cursorKey: Uint8Array) {}
 
     private mac(body: string) {
@@ -185,7 +186,7 @@ export class Queries {
         return {
             space: current,
             doc,
-            document: digest(bytes),
+            document: snapshotDigest(bytes),
             metadata: {
                 status: 'ok', space_id: id, data_source: 'google_drive',
                 cloud_updated_at: validTimestamp(doc.cloud_updated_at),
@@ -204,7 +205,7 @@ export class Queries {
     async list(caller: Caller, input: z.infer<typeof listInput>) {
         const { space, doc, document, metadata } = await this.snapshot(caller, input.space_id);
         const notes = permissions(space, caller).includes('tasks.notes.read');
-        const context = digest(JSON.stringify([
+        const context = snapshotDigest(JSON.stringify([
             caller.subject, caller.clientId, space.id, space.generation, notes, input.progress,
             input.date_from, input.date_to, input.plan_id, input.source, input.limit
         ]));
@@ -223,10 +224,11 @@ export class Queries {
             next_cursor: next < matches.length ? this.encodeCursor({ context, document, offset: next }) : null };
     }
 
-    async get(caller: Caller, input: z.infer<typeof detailInput>) {
-        const { metadata, doc, space } = await this.snapshot(caller, input.space_id);
+    async get(caller: Caller, input: z.infer<typeof detailInput>, includeSnapshotVersion = false) {
+        const { metadata, doc, space, document } = await this.snapshot(caller, input.space_id);
         const row = taskRows(doc).get(input.task_id);
         if (!row) throw new ServiceError('task_not_found');
-        return { ...metadata, task: detail(input.task_id, row, permissions(space, caller).includes('tasks.notes.read')) };
+        return { ...metadata, ...(includeSnapshotVersion ? { snapshot_version: document } : {}),
+            task: detail(input.task_id, row, permissions(space, caller).includes('tasks.notes.read')) };
     }
 }

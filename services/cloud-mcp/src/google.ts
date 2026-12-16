@@ -20,6 +20,11 @@ interface DriveFile {
     modifiedTime?: string;
 }
 
+function boundId(id: string): string {
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) throw new ServiceError('sync_document_binding_changed');
+    return id;
+}
+
 function asObject(value: unknown): Record<string, unknown> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ServiceError('upstream_invalid_response');
     return value as Record<string, unknown>;
@@ -180,7 +185,27 @@ export class Google {
     }
 
     downloadSyncFile(fileId: string, accessToken: string): Promise<Buffer> {
-        if (!/^[A-Za-z0-9_-]{1,200}$/.test(fileId)) throw new ServiceError('sync_document_binding_changed');
-        return this.drive(`files/${encodeURIComponent(fileId)}`, { alt: 'media' }, accessToken);
+        return this.drive(`files/${boundId(fileId)}`, { alt: 'media' }, accessToken);
+    }
+
+    async syncFileContent(fileId: string, accessToken: string): Promise<{ revision: string; checksum: string }> {
+        const result = parseResponse(await this.drive(`files/${boundId(fileId)}`, {
+            fields: 'id,headRevisionId,md5Checksum,trashed,spaces'
+        }, accessToken));
+        if (result.id !== fileId || result.trashed !== false || !Array.isArray(result.spaces) ||
+            !result.spaces.includes('appDataFolder') || typeof result.headRevisionId !== 'string' || !result.headRevisionId ||
+            typeof result.md5Checksum !== 'string' || !/^[a-f0-9]{32}$/.test(result.md5Checksum)) {
+            throw new ServiceError('sync_document_binding_changed');
+        }
+        return { revision: result.headRevisionId, checksum: result.md5Checksum };
+    }
+
+    async replaceBoundSyncFile(fileId: string, accessToken: string, bytes: Buffer): Promise<void> {
+        if (bytes.length > MAX_DOCUMENT_BYTES) throw new ServiceError('upstream_response_too_large');
+        const { status } = await this.request(`https://www.googleapis.com/upload/drive/v3/files/${boundId(fileId)}?uploadType=media&fields=id`, {
+            method: 'PATCH', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+            body: new Uint8Array(bytes)
+        });
+        if (status !== 200) throw new ServiceError('drive_write_unverified');
     }
 }
