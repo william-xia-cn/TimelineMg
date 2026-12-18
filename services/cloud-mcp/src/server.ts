@@ -88,7 +88,8 @@ function registerWriteTools(server: McpServer, writes: TaskWrites, caller: Calle
         annotations: { ...hints, destructiveHint: false }
     }, input => toolResult(() => writes.execute(caller, { kind: 'create', input })));
     server.registerTool('timewhere_task_update', {
-        description: 'Update a task using its current snapshot_version.', inputSchema: patchTaskInput, annotations: hints
+        description: 'Update only the supplied fields using the current snapshot_version. To move a manual task in place, supply the destination plan_id.',
+        inputSchema: patchTaskInput, annotations: hints
     }, input => toolResult(() => writes.execute(caller, { kind: 'update', input })));
     server.registerTool('timewhere_task_delete', {
         description: 'Delete a confirmed manual task using its current snapshot_version.', inputSchema: deleteTaskInput, annotations: hints

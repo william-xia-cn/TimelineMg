@@ -158,6 +158,9 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             const lookup = { space_id: data.space_id, task_id: added.task_id };
             const found = await call('timewhere_task_get', lookup);
             assert.equal(found.snapshot_version, added.snapshot_version);
+            const missingPlan = await call('timewhere_task_update', { ...lookup, expected_snapshot_version: found.snapshot_version,
+                idempotency_key: 'missing-plan', patch: { plan_id: 99 } });
+            assert.equal(missingPlan.reason, 'plan_not_found');
             const done = await call('timewhere_task_complete', { ...lookup, expected_snapshot_version: found.snapshot_version,
                 idempotency_key: 'complete' });
             assert.equal(done.status, 'ok');
@@ -237,6 +240,93 @@ test('pre-upload version and identity checks reject conflicts; ManageBac permits
     s.spaces.get('pilot-a')!.binding!.fileId = 'other';
     await assert.rejects(writer.execute(s.a, create), reason('access_denied'));
     assert.equal(s.transport.writes, 1);
+});
+
+test('Drive task patches preserve omitted fields and never assign a missing plan on create', async () => {
+    const s = setup();
+    const writer = s.writer();
+    const before = fixture();
+    const original = {
+        id: 'manual', source: 'manual', title: 'Original', plan_id: 1, bucket_id: 5,
+        subject: 'Synthetic', notes: 'Synthetic notes', description: 'Synthetic link',
+        labels: [1], checklist: [{ id: 'c', title: 'Check', completed: false }],
+        start_date: '2026-12-01', arranged_date: '2026-12-02', due_date: '2026-12-03', deadline: '2026-12-03',
+        schedule_time: '09:00', duration: 30, priority: 'high', progress: 'in_progress', status: 'in_progress',
+        completed_at: null
+    };
+    const task = synthetic('tasks', original);
+    const seed = { ...before, entities: { ...before.entities, 'tasks:manual': task } };
+    s.transport.bytes = Buffer.from(JSON.stringify(seed));
+    await assert.rejects(writer.execute(s.a, { kind: 'create', input: { ...data, plan_id: 99 } }), reason('plan_not_found'));
+    assert.equal(s.transport.writes, 0);
+
+    const cases = [
+        { patch: { title: 'Renamed' }, changes: { title: 'Renamed' } },
+        { patch: { due_date: '2026-12-04' }, changes: { due_date: '2026-12-04', deadline: '2026-12-04' } },
+        { patch: { due_date: null }, changes: { due_date: null, deadline: null } },
+        { patch: { progress: 'completed' as const }, changes: { progress: 'completed', status: 'completed' } }
+    ];
+    let expected: Record<string, unknown> = original;
+    for (const [index, { patch, changes }] of cases.entries()) {
+        await writer.execute(s.a, { kind: 'update', input: {
+            space_id: data.space_id, task_id: original.id, idempotency_key: `partial-${index}`,
+            expected_snapshot_version: snapshotDigest(s.transport.bytes), patch
+        } });
+        const doc = JSON.parse(s.transport.bytes.toString()) as typeof seed;
+        const { updated_at, ...record } = doc.entities['tasks:manual'].record;
+        assert.equal(typeof updated_at, 'string');
+        expected = { ...expected, ...changes, ...('progress' in patch ? { completed_at: updated_at } : {}) };
+        assert.deepEqual(record, expected);
+        assert.deepEqual(doc.entities['tasks:mb'], before.entities['tasks:mb']);
+        assert.deepEqual(doc.entities['plans:1'], before.entities['plans:1']);
+        assert.deepEqual(doc.tombstones, before.tombstones);
+    }
+    assert.equal(s.transport.writes, cases.length);
+});
+
+test('moving an orphaned manual task keeps its ID and content and rejects invalid moves before uploading', async () => {
+    const s = setup();
+    const writer = s.writer(['b']);
+    const transport = s.transports.get('b')!;
+    const before = fixture();
+    const original = {
+        id: 'orphan', title: 'Fixture', plan_id: 99, bucket_id: null, labels: [], source: 'manual', subject: 'Old',
+        subject_in_matrixview: 'Old mapping', notes: 'Fixture note https://example.invalid/note',
+        description: 'Fixture description https://example.invalid/details', progress: 'completed', status: 'completed',
+        completed_at: '2026-12-03T12:00:00Z', due_date: '2026-12-03', arranged_date: '2026-12-02',
+        checklist: [{ id: 'check', completed: true }], custom_field: { retained: true }
+    };
+    const targetPlan = synthetic('plans', { id: 8, name: 'Fixture plan', subject: 'Destination', subject_in_matrixview: 'New mapping' });
+    const attached = synthetic('tasks', { ...original, id: 'attached', plan_id: 1, bucket_id: 5, labels: [6] });
+    const seed = { ...before, entities: { ...before.entities, 'plans:8': targetPlan,
+        'buckets:5': synthetic('buckets', { id: 5, plan_id: 1 }), 'labels:6': synthetic('labels', { id: 6, plan_id: 1 }),
+        'tasks:orphan': synthetic('tasks', original), 'tasks:attached': attached }, tombstones: { 'plans:1': { id: '1' } } };
+    transport.bytes = Buffer.from(JSON.stringify(seed));
+    const version = snapshotDigest(transport.bytes);
+    const move = (task_id: string, plan_id: number, idempotency_key: string, expected_snapshot_version = version) => ({
+        kind: 'update' as const, input: { space_id: 'pilot-b', task_id, idempotency_key, expected_snapshot_version, patch: { plan_id } }
+    });
+    await assert.rejects(writer.execute(s.a, move('orphan', 8, 'other-account')), reason('access_denied'));
+    await assert.rejects(writer.execute(s.b, move('orphan', 8, 'stale', 'stale')), reason('snapshot_conflict'));
+    await assert.rejects(writer.execute(s.b, move('orphan', 1, 'tombstoned')), reason('plan_not_found'));
+    await assert.rejects(writer.execute(s.b, move('attached', 8, 'attached')), reason('plan_attachment_conflict'));
+    await assert.rejects(writer.execute(s.b, move('mb', 8, 'protected')), reason('source_task_readonly'));
+    assert.equal(transport.writes, 0);
+    const receipt = await writer.execute(s.b, move('orphan', 8, 'move'));
+    assert.equal(receipt.task_id, original.id);
+    const doc = JSON.parse(transport.bytes.toString()) as typeof seed;
+    const { ['tasks:orphan']: moved, ...untouched } = doc.entities;
+    const { ['tasks:orphan']: _original, ...otherEntities } = seed.entities;
+    assert.deepEqual(untouched, otherEntities);
+    assert.deepEqual(doc.tombstones, seed.tombstones);
+    const { updated_at, ...record } = moved.record;
+    assert.equal(typeof updated_at, 'string');
+    assert.deepEqual(record, { ...original, plan_id: 8, subject: 'Destination', subject_in_matrixview: 'New mapping' });
+    assert.equal(moved.hash, sync.hashValue(moved.record));
+    assert.equal((await writer.execute(s.b, move('orphan', 8, 'move'))).replayed, true);
+    assert.equal(transport.writes, 1);
+    assert.equal(s.transport.writes, 0);
+    assert.equal(s.transports.get('c')!.writes, 0);
 });
 
 test('write configuration keeps legacy A, defaults B/C to read-only, and rejects bad or duplicate pins', () => {

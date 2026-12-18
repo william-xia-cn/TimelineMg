@@ -16,7 +16,7 @@ const progress = z.enum(['not_started', 'in_progress', 'completed']);
 const id = z.union([z.string().min(1).max(160), z.number().int().safe()]);
 export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, due_date: due.optional() });
 export const patchTaskInput = detailInput.extend({ ...fields, ...version, patch: z.strictObject({
-    title: title.optional(), progress: progress.optional(), due_date: due.optional()
+    title: title.optional(), progress: progress.optional(), due_date: due.optional(), plan_id: id.optional()
 }).refine(p => Object.keys(p).length > 0) });
 export const transitionInput = detailInput.extend({ ...fields, ...version });
 export const deleteTaskInput = transitionInput.extend({ user_confirmed: z.literal(true) });
@@ -58,6 +58,31 @@ function entity(doc: Snapshot, key: string, table: string) {
     return value.data;
 }
 
+function activePlan(doc: Snapshot, planId: string | number) {
+    const key = 'plans:' + planId;
+    const plan = entity(doc, key, 'plans');
+    if (!plan || plan.record.id !== planId || Object.hasOwn(doc.tombstones, key)) throw new ServiceError('plan_not_found');
+    return plan.record;
+}
+
+function planChange(doc: Snapshot, task: Record<string, unknown>, planId: string | number) {
+    const plan = activePlan(doc, planId);
+    if (planId === task.plan_id) return {};
+    const belongsToPlan = (table: string, itemId: unknown) => {
+        const parsed = id.safeParse(itemId);
+        if (!parsed.success) return false;
+        const key = table + ':' + parsed.data;
+        const item = entity(doc, key, table);
+        return !Object.hasOwn(doc.tombstones, key) && item?.record.id === parsed.data && item.record.plan_id === planId;
+    };
+    // Do not silently drop attachments that belong to another plan.
+    if ((task.bucket_id != null && !belongsToPlan('buckets', task.bucket_id)) ||
+        (task.labels != null && (!Array.isArray(task.labels) || !task.labels.every(label => belongsToPlan('labels', label))))) {
+        throw new ServiceError('plan_attachment_conflict');
+    }
+    return { subject: plan.subject ?? null, subject_in_matrixview: plan.subject_in_matrixview ?? null };
+}
+
 function mutate(doc: Snapshot, command: Command, now: string) {
     const taskId = command.kind === 'create' ? randomUUID() : command.input.task_id;
     const key = 'tasks:' + taskId;
@@ -77,12 +102,10 @@ function mutate(doc: Snapshot, command: Command, now: string) {
         let record: Record<string, unknown>;
         if (command.kind === 'create') {
             const { plan_id, due_date = null } = command.input;
-            const planKey = 'plans:' + plan_id;
-            const plan = entity(doc, planKey, 'plans');
-            if (plan?.record.id !== plan_id || Object.hasOwn(doc.tombstones, planKey)) throw new ServiceError('plan_not_found');
+            const plan = activePlan(doc, plan_id);
             if (previous) throw new ServiceError('task_id_conflict');
             record = { id: taskId, title: command.input.title, plan_id, due_date, deadline: due_date,
-                subject: plan.record.subject ?? null, bucket_id: null, start_date: null, arranged_date: null,
+                subject: plan.subject ?? null, bucket_id: null, start_date: null, arranged_date: null,
                 progress: 'not_started', status: 'pending', completed_at: null, priority: 'medium', source: 'manual',
                 readonly: false, notes: '', labels: [], checklist: [], schedule_time: null, duration: 45,
                 created_at: now, updated_at: now };
@@ -91,7 +114,8 @@ function mutate(doc: Snapshot, command: Command, now: string) {
             if (!previous) throw new ServiceError('task_not_found');
             const patch = command.input.patch;
             assertWritable(previous.record, Object.keys(patch).every(field => field === 'progress'));
-            const changes = { ...patch, ...('due_date' in patch ? { deadline: patch.due_date } : {}),
+            const changes = { ...patch, ...(patch.plan_id !== undefined ? planChange(doc, previous.record, patch.plan_id) : {}),
+                ...('due_date' in patch ? { deadline: patch.due_date } : {}),
                 ...(patch.progress ? { status: patch.progress === 'not_started' ? 'pending' : patch.progress,
                     completed_at: patch.progress === 'completed' ? previous.record.completed_at ?? now : null } : {}),
                 updated_at: now };

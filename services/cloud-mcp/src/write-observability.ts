@@ -23,7 +23,7 @@ export const jsonWriteLogger: WriteLogger = event => console.log(JSON.stringify(
 
 const failureReasons = new Set([
     'access_denied', 'ambiguous_sync_document', 'connection_changed', 'drive_read_denied', 'drive_unavailable',
-    'idempotency_conflict', 'invalid_sync_document', 'plan_not_found', 'reauthorization_required',
+    'idempotency_conflict', 'invalid_sync_document', 'plan_attachment_conflict', 'plan_not_found', 'reauthorization_required',
     'snapshot_conflict', 'source_task_readonly', 'sync_document_binding_changed', 'sync_document_missing',
     'task_deleted', 'task_id_conflict', 'task_not_found', 'upstream_timeout', 'upstream_unavailable',
     'write_busy', 'write_review_required'
