@@ -45,6 +45,8 @@
 
 ## NEXT
 
+- [ ] **高严重度：云端任务写入对 Chrome 同步过于敏感**。现有控件按记录合并，但仍把同一份 Drive 同步文件整份上传；MCP 按整份文件的版本检查写入，控件同期上传即使未改目标任务，也可能触发 `snapshot_conflict`。MCP 的写锁不约束控件，写前检查也不是原子条件，已验证写入仍有被后续上传覆盖的风险。同键重试假成功已修复，本项仍未解决；不把具体事故归因于某台设备。后续评审按任务提交、独立任务版本和删除标记，并用合成数据验证并发不丢失、删除不复活。详见[防覆盖方案](docs/specs/FEATURE_SPEC_CLOUD_MCP.md#写入可靠性重试必须核验防覆盖另立上线门槛)。
+
 - [x] Build&Test ownership of Product&Project Mg's accidental `extension/shared/js/icons.js` hotfix diff is closed. The icon library is in the baseline commit, `icons.js` has no active diff, remote Google Fonts remain removed, and `baseline-safety` verifies static Material icon coverage.
 - [x] Build&Test completed MatrixView correction pass; Product&Project Mg accepted implementation with private sample hygiene required before commit: `docs/handoffs/outbox/REVIEW-MATRIXVIEW-IMPORT-PLAN-001.md`.
 - [x] Build&Test completed MatrixView PDF input correction; Product&Project Mg accepted day reconstruction with private sample hygiene required before commit.
