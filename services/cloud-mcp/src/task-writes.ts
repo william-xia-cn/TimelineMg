@@ -5,7 +5,7 @@ import { pilotSubject, CODEX_CLIENT } from './issuer.js';
 import type { PilotWriteGrant } from './pilot-write-config.js';
 import { detailInput, snapshotDigest, spaceInput } from './tasks.js';
 import { requireSpace, ServiceError, type Caller, type CredentialVault, type Space, type Store } from './types.js';
-import type { WriteJournal } from './write-journal.js';
+import type { WriteJournal, WriteReceipt } from './write-journal.js';
 import { observeTaskWrite, type WriteLogger } from './write-observability.js';
 
 const fields = { idempotency_key: z.string().min(1).max(128) };
@@ -188,12 +188,31 @@ export class TaskWrites {
         return observeTaskWrite(command.input.space_id, command.kind, () => this.write(caller, command), this.writeLogger);
     }
 
+    private async verifyReplay(caller: Caller, command: Command, space: Space, binding: NonNullable<Space['binding']>, receipt: WriteReceipt) {
+        const access = await this.google.refresh(await this.vault.decrypt(space.id, binding.encryptedRefreshToken));
+        if ((await this.google.findSyncFile(access)).id !== binding.fileId) throw new ServiceError('sync_document_binding_changed');
+        const doc = decode(await this.google.downloadSyncFile(binding.fileId, access));
+        const current = await this.authorize(caller, space.id);
+        if (current.space.generation !== space.generation || current.binding.fileId !== binding.fileId) {
+            throw new ServiceError('connection_changed');
+        }
+
+        const key = 'tasks:' + receipt.task_id;
+        const tombstoned = Object.hasOwn(doc.tombstones, key);
+        if (command.kind === 'delete') {
+            if (!tombstoned || Object.hasOwn(doc.entities, key)) throw new ServiceError('replay_delete_not_confirmed');
+        } else if (tombstoned || !entity(doc, key, 'tasks')) {
+            throw new ServiceError('replay_task_missing');
+        }
+        return { ...receipt, replayed: true };
+    }
+
     private async write(caller: Caller, command: Command) {
         const spaceId = command.input.space_id;
         const { space, binding } = await this.authorize(caller, spaceId);
         const key = snapshotDigest(stableJson([caller.subject, caller.clientId, space.generation, binding.fileId, command.input.idempotency_key]));
         const replay = await this.journal.acquire(spaceId, key, snapshotDigest(stableJson(command)));
-        if (replay) return { ...replay, replayed: true };
+        if (replay) return this.verifyReplay(caller, command, space, binding, replay);
         let pending = false;
         try {
             const access = await this.google.refresh(await this.vault.decrypt(spaceId, binding.encryptedRefreshToken));

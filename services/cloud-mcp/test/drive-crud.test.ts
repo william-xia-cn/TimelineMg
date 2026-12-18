@@ -77,7 +77,7 @@ function setup(writeLogger: WriteLogger = () => {}) {
         consumeAttempt: unused, connect: unused, disconnect: unused };
     const vault: CredentialVault = { encrypt: async () => 'sealed-synthetic', decrypt: async spaceId => spaceId };
     const transports = new Map(['a', 'b', 'c'].map(suffix => [suffix, {
-        bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, onVersion: () => {},
+        bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, downloads: 0, downloadStatus: 200, onVersion: () => {},
         onUpload: (): void | Promise<void> => {}, listedId: 'fixture-file-' + suffix
     }]));
     let driveCalls = 0;
@@ -98,7 +98,11 @@ function setup(writeLogger: WriteLogger = () => {}) {
                 return Response.json({ files: [{ id: transport.listedId, name: 'timewhere-sync-v1.json' }] });
             }
             if (url.pathname === '/drive/v3/files/' + file && method === 'GET') {
-                if (url.searchParams.get('alt') === 'media') return new Response(new Uint8Array(transport.bytes));
+                if (url.searchParams.get('alt') === 'media') {
+                    transport.downloads++;
+                    return transport.downloadStatus === 200 ? new Response(new Uint8Array(transport.bytes)) :
+                        Response.json({}, { status: transport.downloadStatus });
+                }
                 transport.onVersion();
                 return Response.json({ id: file, headRevisionId: String(transport.version),
                     md5Checksum: createHash('md5').update(transport.bytes).digest('hex'), spaces: ['appDataFolder'], trashed: false });
@@ -164,10 +168,15 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             const done = await call('timewhere_task_complete', { ...lookup, expected_snapshot_version: found.snapshot_version,
                 idempotency_key: 'complete' });
             assert.equal(done.status, 'ok');
-            const deleted = await call('timewhere_task_delete', { ...lookup, expected_snapshot_version: done.snapshot_version,
-                idempotency_key: 'delete', user_confirmed: true });
+            const deleteArgs = { ...lookup, expected_snapshot_version: done.snapshot_version, idempotency_key: 'delete', user_confirmed: true };
+            const deleted = await call('timewhere_task_delete', deleteArgs);
             assert.equal(deleted.status, 'ok');
             assert.equal((await call('timewhere_task_get', lookup)).reason, 'task_not_found');
+            const repeatedDelete = await client.callTool({ name: 'timewhere_task_delete', arguments: deleteArgs });
+            assert.deepEqual(repeatedDelete.structuredContent, { ...deleted, replayed: true });
+            const repeatedCreate = await client.callTool({ name: 'timewhere_task_create', arguments: data });
+            assert.equal(repeatedCreate.isError, true);
+            assert.deepEqual(repeatedCreate.structuredContent, { status: 'error', reason: 'replay_task_missing' });
             const doc = JSON.parse(s.transport.bytes.toString()) as ReturnType<typeof fixture>;
             assert.deepEqual(doc.extension, fixture().extension);
             assert.deepEqual(doc.entities, fixture().entities);
@@ -198,6 +207,64 @@ test('Drive journals replay across instances, reject conflicting keys, and keep 
         ...Array.from({length: 3}, () => ['failed', 'write_review_required', 'review_required'])
     ]);
     assert.doesNotMatch(JSON.stringify(events), /New|fixture-file|response lost|sealed-synthetic|task_id|snapshot_version/);
+});
+
+test('an old snapshot can erase a verified create; replay reads the head and fails without re-creating it', async () => {
+    const events: Parameters<WriteLogger>[0][] = [];
+    const s = setup(event => events.push(event));
+    const original = s.transport.bytes;
+    const created = await s.writer().execute(s.a, create);
+    const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
+    const target = { space_id: 'pilot-a', task_id: created.task_id };
+    assert.equal((await queries.get(s.a, target)).task.id, created.task_id);
+    const receipts = [...s.docs];
+
+    s.transport.bytes = original;
+    s.transport.version++;
+    await assert.rejects(queries.get(s.a, target), reason('task_not_found'));
+    const reads = s.transport.downloads;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(s.writer().execute(s.a, create), reason('replay_task_missing'));
+    }
+    assert.equal(s.transport.downloads, reads + 2);
+    assert.deepEqual([...s.docs], receipts);
+    assert.deepEqual(events.slice(1).map(({ outcome, reason }) => [outcome, reason]),
+        [['failed', 'replay_task_missing'], ['failed', 'replay_task_missing']]);
+    await assert.rejects(queries.get(s.a, target), reason('task_not_found'));
+    assert.equal(s.transport.writes, 1);
+    assert.equal(s.transport.bytes, original);
+});
+
+test('replay fails closed on an unreadable document, lost update target, or lost delete marker', async () => {
+    const s = setup();
+    const writer = s.writer();
+    const original = s.transport.bytes;
+    const created = await writer.execute(s.a, create);
+    const oldHead = s.transport.bytes;
+    const id = created.task_id;
+    const update = { kind: 'update', input: { space_id: data.space_id, task_id: id, idempotency_key: 'update-replay',
+        expected_snapshot_version: created.snapshot_version, patch: { title: 'Updated' } } } as const;
+    const updated = await writer.execute(s.a, update);
+    assert.equal((await writer.execute(s.a, create)).task_id, id);
+    s.transport.downloadStatus = 403;
+    await assert.rejects(writer.execute(s.a, update), reason('drive_read_denied'));
+    s.transport.downloadStatus = 200;
+    s.transport.listedId = 'other-file';
+    await assert.rejects(writer.execute(s.a, update), reason('sync_document_binding_changed'));
+    s.transport.listedId = 'fixture-file-a';
+    const deleted = { kind: 'delete', input: { space_id: data.space_id, task_id: id, idempotency_key: 'delete-replay',
+        expected_snapshot_version: updated.snapshot_version, user_confirmed: true } } as const;
+    await writer.execute(s.a, deleted);
+    assert.equal((await writer.execute(s.a, deleted)).replayed, true);
+    await assert.rejects(writer.execute(s.a, update), reason('replay_task_missing'));
+    const receipts = [...s.docs];
+    for (const bytes of [original, oldHead]) {
+        s.transport.bytes = bytes;
+        s.transport.version++;
+        await assert.rejects(writer.execute(s.a, deleted), reason('replay_delete_not_confirmed'));
+    }
+    assert.equal(s.transport.writes, 3);
+    assert.deepEqual([...s.docs], receipts);
 });
 
 test('transactional space lock blocks a second writer and an immediate overwrite fails read-back', async () => {
