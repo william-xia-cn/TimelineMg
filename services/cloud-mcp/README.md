@@ -89,6 +89,8 @@ gcloud run services update-traffic timewhere-cloud-mcp --project=timewhere --reg
 2. A 用既有会话运行 `node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-a --global --expect-write`，不重新登录。B/C 分别在已存在的独立 `CODEX_HOME` 下运行，不改全局 A。例：`node services/cloud-mcp/test/codex-pilot-smoke.mjs pilot-b --expect-read-only`；经批准开启 B 后改用 `--expect-write`，C 仍为 `--expect-read-only`。C 获准后同样执行。脚本验证授权空间、跨空间读拒绝、工具清单和自身详情版本；写工具只做发现核对，不调用。历史只读修订可用 `--expect-read-only` 检查 A。
 3. 需要真实写入验收时，先 B 后 C；各用一条标记任务验证现有 Chrome 控件和正式同步文件中的新增、修改和删除，复查两端清理。该步骤不由只读脚本执行。若出现 `write_review_required` 或遗留写锁，不重试上传；关闭该空间的写开关并保留其他空间配置，再按[方案的故障处理](../../docs/specs/FEATURE_SPEC_CLOUD_MCP.md#p2-最小试点同一-drive-同步文件控件零修改)人工核对。
 
+仅对已有已验证回执的删除，重试可以更新 `expected_snapshot_version`，前提是同一幂等键及其他参数不变。服务用回执中保存的写前版本核对原请求，再只读检查当前删除结果；不再删除。任务重现或删除标记缺失时返回 `replay_delete_not_confirmed`。新的删除仍须匹配当前快照，未验证的回执和其他请求不适用这个例外。
+
 ## 写入可观测性
 
 - `task_write_result` 记录已验证、幂等回放或失败。可用字段为试点代号、操作类别、结果、耗时、限定理由和必要的锁龄。开始、完成及重开归为 `update`。不记录任务正文、请求/响应原文、账号、任务或文件 ID、幂等键、摘要、凭据、密文及上游异常详情。

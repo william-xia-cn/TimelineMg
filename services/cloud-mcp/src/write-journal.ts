@@ -2,8 +2,9 @@ import { Timestamp, type Firestore } from '@google-cloud/firestore';
 import { ServiceError } from './types.js';
 
 export type WriteReceipt = { status: 'ok'; space_id: string; task_id: string; snapshot_version: string; cloud_updated_at: string };
+type VerifiedFingerprint = (before: string) => string;
 export interface WriteJournal {
-    acquire(space: string, key: string, fingerprint: string): Promise<WriteReceipt | null>;
+    acquire(space: string, key: string, fingerprint: string, verifiedFingerprint?: VerifiedFingerprint): Promise<WriteReceipt | null>;
     prepare(space: string, key: string, evidence: { before: string; after: string; recovery: string }): Promise<void>;
     complete(space: string, key: string, result: WriteReceipt): Promise<void>;
     cancel(space: string, key: string): Promise<void>;
@@ -27,12 +28,23 @@ export class FirestoreWriteJournal implements WriteJournal {
         return { lock, receipt: lock.collection('operations').doc(key) };
     }
 
-    async acquire(space: string, key: string, fingerprint: string) {
+    async acquire(space: string, key: string, fingerprint: string, verifiedFingerprint?: VerifiedFingerprint) {
         const { lock, receipt } = this.refs(space, key);
         return this.db.runTransaction(async tx => {
             const [lease, operation] = await tx.getAll(lock, receipt);
-            if (operation.exists && operation.get('fingerprint') !== fingerprint) throw new ServiceError('idempotency_conflict');
-            if (operation.get('status') === 'verified') return operation.get('result') as WriteReceipt;
+            const verified = operation.get('status') === 'verified';
+            const stored = operation.get('fingerprint');
+            if (operation.exists && stored !== fingerprint) {
+                // A relaxed match may only return an existing verified receipt, never acquire a lock.
+                const before = operation.get('before');
+                if (!verified || !verifiedFingerprint || typeof before !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(before) ||
+                    typeof stored !== 'string' || verifiedFingerprint(before) !== stored) throw new ServiceError('idempotency_conflict');
+            }
+            if (verified) {
+                const result = operation.get('result') as WriteReceipt | undefined;
+                if (result?.status !== 'ok') throw new ServiceError('write_review_required');
+                return result;
+            }
             if (lease.get('status') === 'pending') throw new ServiceError('write_review_required');
             if (lease.exists || operation.exists) {
                 throw new WriteBusyError(writeLockTime((lease.exists ? lease : operation).get('createdAt')));

@@ -229,7 +229,10 @@ export class TaskWrites {
         const spaceId = command.input.space_id;
         const { space, binding } = await this.authorize(caller, spaceId);
         const key = snapshotDigest(stableJson([caller.subject, caller.clientId, space.generation, binding.fileId, command.input.idempotency_key]));
-        const replay = await this.journal.acquire(spaceId, key, snapshotDigest(stableJson(command)));
+        // A verified delete necessarily matched its recorded pre-write snapshot. Reconstruct that request so old receipts still work.
+        const verifiedFingerprint = command.kind === 'delete' ? (before: string) =>
+            snapshotDigest(stableJson({ ...command, input: { ...command.input, expected_snapshot_version: before } })) : undefined;
+        const replay = await this.journal.acquire(spaceId, key, snapshotDigest(stableJson(command)), verifiedFingerprint);
         if (replay) return this.verifyReplay(caller, command, space, binding, replay);
         let pending = false;
         try {

@@ -179,7 +179,9 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             const deleted = await call('timewhere_task_delete', deleteArgs);
             assert.equal(deleted.status, 'ok');
             assert.equal((await call('timewhere_task_get', lookup)).reason, 'task_not_found');
-            const repeatedDelete = await client.callTool({ name: 'timewhere_task_delete', arguments: deleteArgs });
+            const repeatedDelete = await client.callTool({ name: 'timewhere_task_delete', arguments: {
+                ...deleteArgs, expected_snapshot_version: deleted.snapshot_version
+            } });
             assert.deepEqual(repeatedDelete.structuredContent, { ...deleted, replayed: true });
             const repeatedCreate = await client.callTool({ name: 'timewhere_task_create', arguments: { ...data, due_date: '2026-12-03' } });
             assert.equal(repeatedCreate.isError, true);
@@ -271,6 +273,64 @@ test('replay fails closed on an unreadable document, lost update target, or lost
         await assert.rejects(writer.execute(s.a, deleted), reason('replay_delete_not_confirmed'));
     }
     assert.equal(s.transport.writes, 3);
+    assert.deepEqual([...s.docs], receipts);
+});
+
+test('a verified delete with a refreshed snapshot version replays read-only, including after a stale upload revives the task', async () => {
+    const s = setup();
+    const writer = s.writer();
+    const created = await writer.execute(s.a, create);
+    const oldSnapshot = JSON.parse(s.transport.bytes.toString());
+    const remove = { kind: 'delete', input: { space_id: data.space_id, task_id: created.task_id, idempotency_key: 'delete-refreshed',
+        expected_snapshot_version: created.snapshot_version, user_confirmed: true } } as const;
+    const deleted = await writer.execute(s.a, remove);
+    const receipts = [...s.docs];
+    const retry = (expected_snapshot_version: string) => ({ ...remove, input: { ...remove.input, expected_snapshot_version } });
+    const reads = s.transport.downloads;
+    assert.notEqual(deleted.snapshot_version, remove.input.expected_snapshot_version);
+    assert.deepEqual(await s.writer().execute(s.a, retry(deleted.snapshot_version)), { ...deleted, replayed: true });
+    await assert.rejects(writer.execute(s.a, { ...retry(deleted.snapshot_version), input: {
+        ...retry(deleted.snapshot_version).input, task_id: 'another-task' } }), reason('idempotency_conflict'));
+    const update = { kind: 'update', input: { space_id: data.space_id, task_id: created.task_id,
+        idempotency_key: remove.input.idempotency_key, expected_snapshot_version: deleted.snapshot_version, patch: { title: 'Changed action' } } } as const;
+    await assert.rejects(writer.execute(s.a, update), reason('idempotency_conflict'));
+    assert.equal(s.transport.downloads, reads + 1);
+
+    const overwritten = Buffer.from(JSON.stringify({ ...oldSnapshot, cloud_updated_at: '2026-12-19T02:00:00Z' }));
+    s.transport.bytes = overwritten;
+    s.transport.version++;
+    const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
+    const head = await queries.get(s.a, { space_id: data.space_id, task_id: created.task_id }, true);
+    assert.notEqual(head.snapshot_version, remove.input.expected_snapshot_version);
+    assert.notEqual(head.snapshot_version, deleted.snapshot_version);
+    assert.ok(head.snapshot_version);
+    await assert.rejects(s.writer().execute(s.a, retry(head.snapshot_version)), reason('replay_delete_not_confirmed'));
+    assert.equal(s.transport.downloads, reads + 3);
+    assert.equal(s.transport.writes, 2);
+    assert.equal(s.transport.bytes, overwritten);
+    assert.deepEqual([...s.docs], receipts);
+});
+
+test('a refreshed version cannot replay an unverified delete or bypass a new delete precondition', async () => {
+    const s = setup();
+    const writer = s.writer();
+    const created = await writer.execute(s.a, create);
+    const remove = { kind: 'delete', input: { space_id: data.space_id, task_id: created.task_id,
+        idempotency_key: 'pending-delete', expected_snapshot_version: created.snapshot_version, user_confirmed: true } } as const;
+    await assert.rejects(writer.execute(s.a, { ...remove, input: { ...remove.input, expected_snapshot_version: 'A'.repeat(43) } }),
+        reason('snapshot_conflict'));
+    assert.equal(s.transport.writes, 1);
+
+    s.transport.onUpload = () => { throw Error('response lost'); };
+    await assert.rejects(writer.execute(s.a, remove), reason('write_review_required'));
+    assert.equal(s.transport.writes, 2);
+    const reads = s.transport.downloads;
+    const receipts = [...s.docs];
+    await assert.rejects(s.writer().execute(s.a, { ...remove, input: { ...remove.input,
+        expected_snapshot_version: snapshotDigest(s.transport.bytes) } }), reason('idempotency_conflict'));
+    await assert.rejects(s.writer().execute(s.a, remove), reason('write_review_required'));
+    assert.equal(s.transport.downloads, reads);
+    assert.equal(s.transport.writes, 2);
     assert.deepEqual([...s.docs], receipts);
 });
 
