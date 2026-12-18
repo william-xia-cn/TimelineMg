@@ -11,6 +11,8 @@ P1 服务通过 Streamable HTTP 提供四个工具。
 
 日期范围按截止日计算，边界包含当天。有日期过滤时排除无截止日的任务。翻页须保持原筛选条件及页大小。若返回 `stale_cursor`，从第一页重新查询。备注与描述需要 `tasks.notes.read`。结果以已上传到 Google Drive 的文档为准。
 
+`timewhere_task_create` 和 `timewhere_task_update` 都接受 `start_date`（开始日）和 `due_date`（结束日/截止日）。只填写一个日期时，另一端未传且原本为空才补为同一天；已有值不覆盖，两个日期都不传就不补。两个都填时按原值保存，显式传 `null` 表示清空。
+
 ## 本机开发与测试
 
 需要 Node.js 22 或更新版本。在仓库根目录执行以下命令。

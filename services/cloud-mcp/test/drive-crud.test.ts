@@ -157,7 +157,7 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             };
             assert.equal(tools.length, 11);
             assert.equal((await call('timewhere_plans_list', { space_id: 'pilot-a' })).status, 'ok');
-            const added = await call('timewhere_task_create', data);
+            const added = await call('timewhere_task_create', { ...data, due_date: '2026-12-03' });
             assert.equal(added.status, 'ok');
             const lookup = { space_id: data.space_id, task_id: added.task_id };
             const found = await call('timewhere_task_get', lookup);
@@ -165,7 +165,14 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             const missingPlan = await call('timewhere_task_update', { ...lookup, expected_snapshot_version: found.snapshot_version,
                 idempotency_key: 'missing-plan', patch: { plan_id: 99 } });
             assert.equal(missingPlan.reason, 'plan_not_found');
-            const done = await call('timewhere_task_complete', { ...lookup, expected_snapshot_version: found.snapshot_version,
+            const startedOn = await call('timewhere_task_update', { ...lookup, expected_snapshot_version: found.snapshot_version,
+                idempotency_key: 'start-date-only', patch: { start_date: '2026-12-01' } });
+            assert.equal(startedOn.status, 'ok');
+            const dated = await call('timewhere_task_get', lookup);
+            assert.deepEqual(dated.task, { ...found.task as unknown as Record<string, unknown>, start_date: '2026-12-01',
+                updated_at: (dated.task as unknown as Record<string, unknown>).updated_at });
+            assert.equal((dated.task as unknown as Record<string, unknown>).due_date, '2026-12-03');
+            const done = await call('timewhere_task_complete', { ...lookup, expected_snapshot_version: dated.snapshot_version,
                 idempotency_key: 'complete' });
             assert.equal(done.status, 'ok');
             const deleteArgs = { ...lookup, expected_snapshot_version: done.snapshot_version, idempotency_key: 'delete', user_confirmed: true };
@@ -174,7 +181,7 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             assert.equal((await call('timewhere_task_get', lookup)).reason, 'task_not_found');
             const repeatedDelete = await client.callTool({ name: 'timewhere_task_delete', arguments: deleteArgs });
             assert.deepEqual(repeatedDelete.structuredContent, { ...deleted, replayed: true });
-            const repeatedCreate = await client.callTool({ name: 'timewhere_task_create', arguments: data });
+            const repeatedCreate = await client.callTool({ name: 'timewhere_task_create', arguments: { ...data, due_date: '2026-12-03' } });
             assert.equal(repeatedCreate.isError, true);
             assert.deepEqual(repeatedCreate.structuredContent, { status: 'error', reason: 'replay_task_missing' });
             const doc = JSON.parse(s.transport.bytes.toString()) as ReturnType<typeof fixture>;
@@ -185,7 +192,7 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             assert.ok(sync.planSyncMerge(local, doc).apply_local.some((change: { action: string }) => change.action === 'delete_local'));
         } finally { await client.close(); }
     }
-    assert.equal(s.transport.writes, 3);
+    assert.equal(s.transport.writes, 4);
 });
 
 test('Drive journals replay across instances, reject conflicting keys, and keep unverified uploads blocked', async () => {
@@ -349,6 +356,53 @@ test('Drive task patches preserve omitted fields and never assign a missing plan
         assert.deepEqual(doc.tombstones, before.tombstones);
     }
     assert.equal(s.transport.writes, cases.length);
+});
+
+test('manual task writes fill only an omitted empty date from the supplied date', async () => {
+    const s = setup();
+    const writer = s.writer();
+    const first = '2026-12-01', second = '2026-12-03';
+    type Dates = { start_date?: string | null; due_date?: string | null };
+    const createCases: [Dates, (string | null)[]][] = [
+        [{}, [null, null, null]],
+        [{ start_date: first }, [first, first, first]],
+        [{ due_date: second }, [second, second, second]],
+        [{ start_date: first, due_date: second }, [first, second, second]],
+        [{ start_date: first, due_date: null }, [first, null, null]]
+    ];
+    const read = (id: string) => JSON.parse(s.transport.bytes.toString()).entities['tasks:' + id].record;
+    const dates = (id: string) => {
+        const task = read(id);
+        return [task.start_date, task.due_date, task.deadline];
+    };
+    const ids: string[] = [];
+    for (const [i, [input, expected]] of createCases.entries()) {
+        const receipt = await writer.execute(s.a, { kind: 'create', input: { ...data, ...input, idempotency_key: `date-create-${i}` } });
+        ids.push(receipt.task_id);
+        assert.deepEqual(dates(receipt.task_id), expected);
+    }
+    const edit = (task_id: string, patch: Dates & { title?: string }, step: string) => writer.execute(s.a, { kind: 'update', input: {
+        space_id: data.space_id, task_id, patch, idempotency_key: 'date-update-' + step,
+        expected_snapshot_version: snapshotDigest(s.transport.bytes)
+    } });
+    await edit(ids[0], { due_date: second }, 'fill-start');
+    assert.deepEqual(dates(ids[0]), [second, second, second]);
+    await edit(ids[0], { start_date: first }, 'keep-due');
+    assert.deepEqual(dates(ids[0]), [first, second, second]);
+    await edit(ids[0], { due_date: first }, 'keep-start');
+    assert.deepEqual(dates(ids[0]), [first, first, first]);
+    await edit(ids[0], { start_date: null, due_date: second }, 'clear-start');
+    assert.deepEqual(dates(ids[0]), [null, second, second]);
+    await edit(ids[0], { title: 'Only title' }, 'no-date-patch');
+    assert.deepEqual(dates(ids[0]), [null, second, second]);
+    await edit(ids[4], { start_date: second }, 'fill-due');
+    assert.deepEqual(dates(ids[4]), [second, second, second]);
+    const legacy = JSON.parse(s.transport.bytes.toString());
+    delete legacy.entities['tasks:' + ids[4]].record.due_date;
+    s.transport.bytes = Buffer.from(JSON.stringify(legacy));
+    s.transport.version++;
+    await edit(ids[4], { start_date: first }, 'keep-legacy-deadline');
+    assert.deepEqual(dates(ids[4]), [first, undefined, second]);
 });
 
 test('moving an orphaned manual task keeps its ID and content and rejects invalid moves before uploading', async () => {

@@ -11,12 +11,16 @@ import { observeTaskWrite, type WriteLogger } from './write-observability.js';
 const fields = { idempotency_key: z.string().min(1).max(128) };
 const version = { expected_snapshot_version: z.string().regex(/^[A-Za-z0-9_-]{43}$/) };
 const title = z.string().trim().min(1).max(200);
-const due = z.iso.date().nullable();
+const date = z.iso.date().nullable();
+const dateFields = {
+    start_date: date.optional().describe('Start date; if only this date is provided and the due date is empty, use the same date.'),
+    due_date: date.optional().describe('Due date; if only this date is provided and the start date is empty, use the same date.')
+};
 const progress = z.enum(['not_started', 'in_progress', 'completed']);
 const id = z.union([z.string().min(1).max(160), z.number().int().safe()]);
-export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, due_date: due.optional() });
+export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, ...dateFields });
 export const patchTaskInput = detailInput.extend({ ...fields, ...version, patch: z.strictObject({
-    title: title.optional(), progress: progress.optional(), due_date: due.optional(), plan_id: id.optional()
+    title: title.optional(), progress: progress.optional(), plan_id: id.optional(), ...dateFields
 }).refine(p => Object.keys(p).length > 0) });
 export const transitionInput = detailInput.extend({ ...fields, ...version });
 export const deleteTaskInput = transitionInput.extend({ user_confirmed: z.literal(true) });
@@ -83,6 +87,19 @@ function planChange(doc: Snapshot, task: Record<string, unknown>, planId: string
     return { subject: plan.subject ?? null, subject_in_matrixview: plan.subject_in_matrixview ?? null };
 }
 
+function dateChanges(input: { start_date?: string | null; due_date?: string | null }, previous?: Record<string, unknown>) {
+    const empty = (value: unknown) => value == null || value === '';
+    let { start_date, due_date } = input;
+    if (start_date === undefined && typeof due_date === 'string' && empty(previous?.start_date)) start_date = due_date;
+    if (due_date === undefined && typeof start_date === 'string' && empty(previous?.due_date) && empty(previous?.deadline)) {
+        due_date = start_date;
+    }
+    return {
+        ...(start_date !== undefined ? { start_date } : {}),
+        ...(due_date !== undefined ? { due_date, deadline: due_date } : {})
+    };
+}
+
 function mutate(doc: Snapshot, command: Command, now: string) {
     const taskId = command.kind === 'create' ? randomUUID() : command.input.task_id;
     const key = 'tasks:' + taskId;
@@ -101,11 +118,12 @@ function mutate(doc: Snapshot, command: Command, now: string) {
     } else {
         let record: Record<string, unknown>;
         if (command.kind === 'create') {
-            const { plan_id, due_date = null } = command.input;
+            const { plan_id } = command.input;
             const plan = activePlan(doc, plan_id);
             if (previous) throw new ServiceError('task_id_conflict');
-            record = { id: taskId, title: command.input.title, plan_id, due_date, deadline: due_date,
-                subject: plan.subject ?? null, bucket_id: null, start_date: null, arranged_date: null,
+            record = { id: taskId, title: command.input.title, plan_id,
+                start_date: null, due_date: null, deadline: null, ...dateChanges(command.input),
+                subject: plan.subject ?? null, bucket_id: null, arranged_date: null,
                 progress: 'not_started', status: 'pending', completed_at: null, priority: 'medium', source: 'manual',
                 readonly: false, notes: '', labels: [], checklist: [], schedule_time: null, duration: 45,
                 created_at: now, updated_at: now };
@@ -115,7 +133,7 @@ function mutate(doc: Snapshot, command: Command, now: string) {
             const patch = command.input.patch;
             assertWritable(previous.record, Object.keys(patch).every(field => field === 'progress'));
             const changes = { ...patch, ...(patch.plan_id !== undefined ? planChange(doc, previous.record, patch.plan_id) : {}),
-                ...('due_date' in patch ? { deadline: patch.due_date } : {}),
+                ...dateChanges(patch, previous.record),
                 ...(patch.progress ? { status: patch.progress === 'not_started' ? 'pending' : patch.progress,
                     completed_at: patch.progress === 'completed' ? previous.record.completed_at ?? now : null } : {}),
                 updated_at: now };
