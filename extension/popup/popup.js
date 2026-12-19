@@ -67,7 +67,7 @@ async function reloadPopup() {
     await Promise.all([
         loadCurrentTasks(),
         loadHeaderCounts(),
-        renderSidepanelBottomActions()
+        ensureSidepanelDailyJournalSnapshot()
     ]);
 }
 
@@ -249,48 +249,15 @@ function renderNoTask() {
         </div>`;
 }
 
-async function renderSidepanelBottomActions() {
-    const container = document.getElementById('sidepanelBottomActions');
-    if (!container || typeof TimeWhereDB === 'undefined') return;
+async function ensureSidepanelDailyJournalSnapshot() {
+    if (!document.body.classList.contains('sidepanel-body')
+        || typeof TimeWhereDB === 'undefined'
+        || !TimeWhereDB.ensureDailyJournalSnapshot) return;
 
     const now = new Date();
-    const todayStr = formatDateISO(now);
-    if (TimeWhereDB.ensureDailyJournalSnapshot) {
-        await TimeWhereDB.ensureDailyJournalSnapshot(todayStr, now).catch(error => {
-            console.warn('[Popup] Daily journal snapshot skipped:', error);
-        });
-    }
-    const journal = TimeWhereDB.getDailyJournal ? await TimeWhereDB.getDailyJournal(todayStr) : null;
-    const status = journal?.status || (journal?.snapshot_at ? 'snapshot' : 'none');
-    const labelMap = {
-        none: '未生成计划快照',
-        snapshot: '待整理',
-        draft: '草稿',
-        submitted: '已提交'
-    };
-    const buttonText = status === 'submitted' ? '查看今日总结' : '整理今日总结';
-
-    container.innerHTML = `
-        <div class="current-task-quick-add" data-quick-add-date="${escapeAttribute(todayStr)}">
-            <div class="current-task-quick-add-main">
-                <div class="current-task-quick-add-icon"><span class="material-symbols-outlined">playlist_add</span></div>
-                <div class="current-task-quick-add-copy">
-                    <h3>未计划的任务添加</h3>
-                    <p>比如课后作业及其他临时任务</p>
-                </div>
-            </div>
-            <button class="btn-micro primary current-task-quick-add-action" type="button" data-action="quick-add-current-task" data-quick-add-date="${escapeAttribute(todayStr)}">临时添加任务</button>
-        </div>
-        <div class="daily-journal-entry" data-journal-date="${escapeAttribute(todayStr)}">
-            <div class="daily-journal-main">
-                <div class="daily-journal-icon"><span class="material-symbols-outlined">edit</span></div>
-                <div class="daily-journal-copy">
-                    <h3>今日总结</h3>
-                    <p>${escapeHTML(formatDate(todayStr))} · ${escapeHTML(labelMap[status] || labelMap.none)}</p>
-                </div>
-            </div>
-            <button class="btn-micro primary" data-action="open-today-journal" data-journal-date="${escapeAttribute(todayStr)}">${buttonText}</button>
-        </div>`;
+    await TimeWhereDB.ensureDailyJournalSnapshot(formatDateISO(now), now).catch(error => {
+        console.warn('[Popup] Daily journal snapshot skipped:', error);
+    });
 }
 
 function formatDate(dateStr) {

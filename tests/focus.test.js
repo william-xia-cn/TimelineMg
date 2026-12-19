@@ -104,7 +104,6 @@ assert('Shared Google sync status UI defines avatar dot states and popover actio
 assert('Side Panel keeps Popup menu content and exposes four bottom navigation entries',
     sidepanelHtml.includes('id="taskSummary"')
     && sidepanelHtml.includes('id="currentTaskList"')
-    && sidepanelHtml.includes('id="sidepanelBottomActions"')
     && sidepanelHtml.includes('id="btnOpenDashboard"')
     && sidepanelHtml.includes('仪表盘')
     && sidepanelHtml.includes('id="btnOpenTasks"')
@@ -121,17 +120,19 @@ assert('Side Panel keeps Popup menu content and exposes four bottom navigation e
     && popupScript.includes("openExtensionPage('pages/tasks/tasks.html')")
     && popupScript.includes("openExtensionPage('pages/calendar/calendar.html')")
     && popupScript.includes('chrome.runtime.openOptionsPage()'));
-assert('Side Panel renders Dashboard-style temporary task and journal entries before footer only in sidepanel',
-    /id="currentTaskList"[\s\S]*id="sidepanelBottomActions"[\s\S]*<footer class="popup-footer sidepanel-footer"/.test(sidepanelHtml)
+assert('Side Panel omits the temporary task and journal entries while Dashboard retains them',
+    !sidepanelHtml.includes('sidepanelBottomActions')
     && !popupHtml.includes('sidepanelBottomActions')
-    && popupScript.includes('function renderSidepanelBottomActions')
-    && popupScript.includes('未计划的任务添加')
-    && popupScript.includes('比如课后作业及其他临时任务')
-    && popupScript.includes('临时添加任务')
-    && popupScript.includes('今日总结')
-    && popupScript.includes('整理今日总结')
-    && popupScript.includes('查看今日总结'));
-assert('Side Panel temporary task add runs in place with English homework defaults',
+    && !popupScript.includes('renderSidepanelBottomActions')
+    && !popupScript.includes('data-action="quick-add-current-task"')
+    && !popupScript.includes('data-action="open-today-journal"')
+    && focusScript.includes('data-action="quick-add-current-task"')
+    && focusScript.includes('data-action="open-today-journal"'));
+assert('Side Panel still ensures the daily plan snapshot without rendering a journal entry',
+    popupScript.includes('ensureSidepanelDailyJournalSnapshot()')
+    && popupScript.includes("document.body.classList.contains('sidepanel-body')")
+    && popupScript.includes('TimeWhereDB.ensureDailyJournalSnapshot(formatDateISO(now), now)'));
+assert('Side Panel retains its quick-add handler with English homework defaults',
     popupScript.includes("const SIDEPANEL_QUICK_ADD_DEFAULT_PLAN_KEYWORD = 'English'")
     && popupScript.includes("const SIDEPANEL_QUICK_ADD_BUCKET_NAME = '作业'")
     && popupScript.includes("actionEl.dataset.action === 'quick-add-current-task'")
@@ -139,7 +140,7 @@ assert('Side Panel temporary task add runs in place with English homework defaul
     && popupScript.includes('saveSidepanelQuickAddTask')
     && popupScript.includes('TimeWhereDB.ensureBucketTemplateForPlan(plan.id, getSidepanelQuickAddBucketTemplateForPlan(plan))')
     && /const payload|await TimeWhereDB\.addTask\(\{[\s\S]*plan_id:\s*planId[\s\S]*bucket_id:\s*bucketValue \? parseInt\(bucketValue, 10\) : null[\s\S]*start_date:\s*document\.getElementById\('sidepanelQuickAddStartDate'\)\?\.value \|\| todayStr[\s\S]*due_date:\s*document\.getElementById\('sidepanelQuickAddDueDate'\)\?\.value \|\| todayStr[\s\S]*duration:\s*parseInt\(document\.getElementById\('sidepanelQuickAddDuration'\)\?\.value \|\| '30', 10\) \|\| 30/.test(popupScript));
-assert('Side Panel today journal opens and saves in place', popupScript.includes("actionEl.dataset.action === 'open-today-journal'")
+assert('Side Panel retains its in-place journal handler', popupScript.includes("actionEl.dataset.action === 'open-today-journal'")
     && popupScript.includes('openDailyJournalModal')
     && popupScript.includes('buildDailyJournalDraft')
     && popupScript.includes('data-action="save-daily-journal-draft"')
@@ -185,9 +186,6 @@ assert('Popup CSS keeps fixed popup size and adds Side Panel adaptive layout',
     && popupCss.includes('.sidepanel-body .footer-btn')
     && popupCss.includes('flex-direction: row')
     && popupCss.includes('background: rgba(29, 140, 248, 0.08)')
-    && popupCss.includes('.sidepanel-fixed-actions')
-    && popupCss.includes('.sidepanel-body .current-task-quick-add')
-    && popupCss.includes('.sidepanel-body .daily-journal-entry')
     && popupCss.includes('.sidepanel-daily-journal-modal')
     && /sidepanel-daily-journal-modal[\s\S]*height:\s*calc\(100vh - 24px\)/.test(popupCss)
     && /sidepanel-journal-body[\s\S]*flex:\s*1 1 auto[\s\S]*min-height:\s*0[\s\S]*overflow-y:\s*auto/.test(popupCss)
@@ -213,9 +211,7 @@ assert('Current task action buttons are neutral by default and only busy/pressed
     && popupCss.includes('.task-action-controls .btn-micro[data-busy="true"]')
     && popupCss.includes('.task-action-controls .btn-micro:active')
     && focusScript.includes('dashboard-top-action')
-    && popupScript.includes('btn-micro primary current-task-quick-add-action')
-    && focusScript.includes('data-action="open-today-journal"')
-    && popupScript.includes('btn-micro primary" data-action="open-today-journal"'));
+    && focusScript.includes('data-action="open-today-journal"'));
 assert('Dashboard current task cards expose partial complete for ManageBac tasks too',
     focusScript.includes('data-action="toggle-partial-complete-menu"')
     && focusScript.includes('data-partial-complete-menu-for')
