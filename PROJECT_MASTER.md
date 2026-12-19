@@ -104,6 +104,15 @@ Escalate to external advisor for:
 | Public release | NOT_STARTED; explicitly out of MVP scope |
 | Tag | NOT_APPROVED for the CWS `0.2.3` candidate |
 
+### 云端 MCP 与 Chrome 试点部署结构
+
+| 试点 | Chrome 控件 | 用途 |
+| --- | --- | --- |
+| A | 本机解包版（unpacked） | 最先验证控件改动，可独立更新 |
+| B、C | Chrome Web Store 安装版 | 正常使用；按实际已安装版本验收，不假定与 A 同版本 |
+
+以上为产品负责人明确的部署结构。云端 MCP 独立发布；商店审核、分发和实际升级均可能滞后。新云端版本不能让未升级的 B/C 控件丧失原有功能。兼容发布要求见 [D-046](DECISIONS.md)。
+
 ## Known Risks
 
 | Risk | State | Owner | Notes |

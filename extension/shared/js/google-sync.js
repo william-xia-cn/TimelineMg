@@ -103,6 +103,18 @@
         }
     }
 
+    const TASKS_APPLIED_CHANNEL = 'timewhere-google-sync-tasks-applied';
+
+    function notifyTasksApplied() {
+        if (global.TimeWherePlatform?.name !== 'chrome-extension' || typeof global.BroadcastChannel !== 'function') return;
+        try {
+            const channel = new global.BroadcastChannel(TASKS_APPLIED_CHANNEL);
+            try { channel.postMessage('tasks_applied'); } finally { channel.close(); }
+        } catch (_) {
+            // Sync has already applied the changes; a UI notification must not fail the sync.
+        }
+    }
+
     function sanitizeSyncHistoryText(value) {
         const raw = String(value || '').trim();
         if (!raw) return '';
@@ -1423,6 +1435,12 @@
             const lastSyncedHash = local?.last_synced_hash || localTombstone?.last_synced_hash || null;
 
             if (localTombstone) {
+                if (!local && !cloud && cloudTombstone) {
+                    // last_synced_at is a local acknowledgement, not part of the deletion.
+                    const { last_synced_at: localAck, ...localDeletion } = localTombstone;
+                    const { last_synced_at: cloudAck, ...cloudDeletion } = cloudTombstone;
+                    if (stableJson(localDeletion) === stableJson(cloudDeletion)) continue;
+                }
                 if (!cloud || cloud.hash === lastSyncedHash) {
                     uploadTombstones.push(key);
                     addMergeChange(changes, { key, table, id, action: 'upload_delete', tombstone: localTombstone, cloud });
@@ -1603,13 +1621,17 @@
 
     async function applyMergePlanToLocal(db, mergePlan, cloudDoc) {
         const applied = [];
+        let tasksChanged = false;
         for (const change of mergePlan.apply_local || []) {
             if (change.action === 'put_local') {
                 await putEntityToLocal(db, change.entity);
                 applied.push(change.key);
+                if (change.table === 'tasks') tasksChanged = true;
             } else if (change.action === 'delete_local') {
+                const task = change.table === 'tasks' ? await getTableAdapter(db, 'tasks')?.get?.(change.id) : null;
                 await deleteEntityFromLocal(db, change.table, change.id);
                 applied.push(change.key);
+                if (task) tasksChanged = true;
             }
         }
         if (cloudDoc) {
@@ -1619,6 +1641,7 @@
             }
             await writeSyncTombstones(db, tombstones);
         }
+        if (tasksChanged) notifyTasksApplied();
         return { status: 'applied', applied_count: applied.length, applied };
     }
 
@@ -1710,14 +1733,16 @@
                 await applyMergePlanToLocal(db, mergePlan, cloudDoc);
             }
 
-            if (mergePlan.apply_local.length === 0 && mergePlan.upload_keys.length === 0 && mergePlan.upload_tombstones.length === 0) {
+            if (mergePlan.upload_keys.length === 0 && mergePlan.upload_tombstones.length === 0) {
                 const successAt = nowISO();
+                const status = mergePlan.apply_local.length ? 'synced' : 'up_to_date';
+                if (status === 'synced') await setSettingValue(db, GOOGLE_SYNC_LAST_SUCCESS_KEY, successAt);
                 await saveGoogleSyncConflicts(db, [], { status: 'connected', last_success_at: successAt });
-                await finishHistory('up_to_date', {
+                await finishHistory(status, {
                     counts: syncHistoryCountsFromPlan(mergePlan),
                     cloud_updated_at: cloudDoc?.cloud_updated_at || successAt
                 });
-                return { status: 'up_to_date', mergePlan };
+                return { status, mergePlan };
             }
 
             const localAfterApply = await buildLocalSyncDocument(db, options);
@@ -2107,6 +2132,7 @@
         planSyncMerge,
         mergedCloudDocument,
         applyMergePlanToLocal,
+        TASKS_APPLIED_CHANNEL,
         runAutoSync,
         shouldRunAutoSync,
         maybeRunAutoSync,

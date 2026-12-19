@@ -35,6 +35,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else {
             updateSidebarActiveState('my_tasks');
         }
+        listenForSyncedTasks();
         runPlannerTaskArrangeCheck();
         runGoogleSyncCheck();
     } catch (err) {
@@ -301,6 +302,30 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 });
+
+function listenForSyncedTasks() {
+    const channelName = globalThis.TimeWhereGoogleSync?.TASKS_APPLIED_CHANNEL;
+    if (globalThis.TimeWherePlatform?.name !== 'chrome-extension' || !channelName || typeof BroadcastChannel !== 'function') return;
+    const channel = new BroadcastChannel(channelName);
+    let refreshing = false;
+    let pending = false;
+    channel.addEventListener('message', async event => {
+        if (event.data !== 'tasks_applied') return;
+        pending = true;
+        if (refreshing) return;
+        refreshing = true;
+        try {
+            while (pending) {
+                pending = false;
+                await TaskApp.refresh();
+            }
+        } catch (error) {
+            console.warn('[Tasks] Refresh after Google sync failed:', error);
+        } finally {
+            refreshing = false;
+        }
+    });
+}
 
 function runGoogleSyncCheck() {
     if (typeof TimeWhereGoogleSync === 'undefined' || typeof TimeWhereDB === 'undefined') return;

@@ -453,6 +453,29 @@ async function run() {
     );
     assert('sync v1 local tombstone uploads delete when cloud unchanged', localDeletePlan.upload_tombstones.includes('tasks:deleted-task'));
 
+    const tombstone = { table: 'tasks', id: 'deleted-task', deleted_at: '2026-05-15T01:00:00.000Z', last_synced_hash: deletedEntity.hash };
+    const syncedDeletion = new FakeDB();
+    await syncedDeletion.setSetting(GoogleSync.GOOGLE_SYNC_TOMBSTONES_KEY, {
+        [deletedEntity.key]: { ...tombstone, last_synced_at: '2026-05-15T02:00:00.000Z' }
+    });
+    const localBefore = await GoogleSync.buildLocalSyncDocument(syncedDeletion, { device_id: 'device-a' });
+    const remoteBefore = makeSyncDoc(localBefore.entities, { [deletedEntity.key]: tombstone });
+    const legacyDrive = makeDriveClient(remoteBefore);
+    for (let round = 0; round < 2; round++) {
+        const result = await GoogleSync.runAutoSync(syncedDeletion, legacyDrive, { device_id: 'device-a' });
+        assertEqual('sync v1 acknowledged tombstone does not start another write', result.status, 'up_to_date');
+    }
+    assertEqual('skip leaves the original v1 cloud document intact', legacyDrive.state.doc, remoteBefore);
+    assertEqual('skip retains local acknowledgement and tombstone',
+        (await GoogleSync.readSyncTombstones(syncedDeletion))[deletedEntity.key], localBefore.tombstones[deletedEntity.key]);
+    assertEqual('matching tombstones make zero uploads', legacyDrive.state.uploads.length, 0);
+    const missing = GoogleSync.planSyncMerge(localBefore, makeSyncDoc(localBefore.entities));
+    assert('missing remote tombstone is still uploaded', missing.upload_tombstones.includes(deletedEntity.key));
+    const different = GoogleSync.planSyncMerge(localBefore, makeSyncDoc(localBefore.entities, {
+        [deletedEntity.key]: { ...tombstone, deleted_at: '2026-05-15T03:00:00.000Z' }
+    }));
+    assert('different deletion follows the existing merge path', different.upload_tombstones.includes(deletedEntity.key));
+
     const remoteUpdatedAfterDelete = makeEntity('tasks', 'deleted-task', { title: 'Remote changed' }, { last_synced_hash: deletedEntity.hash });
     const deleteConflictPlan = GoogleSync.planSyncMerge(
         makeSyncDoc({}, { [deletedEntity.key]: { table: 'tasks', id: 'deleted-task', deleted_at: '2026-05-15T01:00:00.000Z', last_synced_hash: deletedEntity.hash } }),
@@ -470,6 +493,40 @@ async function run() {
         autoHistory[0]?.status === 'synced'
         && autoHistory[0].counts.uploaded >= 1
         && autoHistory[0].cloud_updated_at);
+
+    const previousChromePlatform = globalThis.TimeWherePlatform;
+    const previousChannel = globalThis.BroadcastChannel;
+    const notices = [];
+    let closed = 0;
+    globalThis.TimeWherePlatform = { name: 'chrome-extension' };
+    globalThis.BroadcastChannel = class {
+        constructor(name) { this.name = name; }
+        postMessage(msg) { notices.push([this.name, msg]); }
+        close() { closed++; }
+    };
+    try {
+        const db = new FakeDB();
+        const base = await GoogleSync.buildLocalSyncDocument(db, { device_id: 'device-a' });
+        const cloudTask = makeEntity('tasks', 'remote-task', { title: 'Remote' });
+        const remote = makeSyncDoc({ ...base.entities, [cloudTask.key]: cloudTask });
+        const drive = makeDriveClient(remote);
+        const result = await GoogleSync.runAutoSync(db, drive, { device_id: 'device-a' });
+        assertEqual('pull-only sync applies the created task and does not upload',
+            [result.status, (await db.db.tasks.get('remote-task'))?.title, drive.state.uploads.length], ['synced', 'Remote', 0]);
+        drive.state.doc = makeSyncDoc(base.entities, { [cloudTask.key]: { table: 'tasks', id: 'remote-task',
+            deleted_at: '2026-05-16T00:00:00Z', last_synced_hash: cloudTask.hash } });
+        await GoogleSync.runAutoSync(db, drive, { device_id: 'device-a' });
+        assert('pull-only sync applies the deletion and preserves its marker', !(await db.db.tasks.get('remote-task'))
+            && Boolean((await GoogleSync.readSyncTombstones(db))[cloudTask.key]));
+        await GoogleSync.runAutoSync(db, drive, { device_id: 'device-a' });
+        assertEqual('Planner notifications occur only for applied task changes', notices,
+            Array.from({ length: 2 }, () => [GoogleSync.TASKS_APPLIED_CHANNEL, 'tasks_applied']));
+        assertEqual('pull-only sync and the next idle run never upload', drive.state.uploads.length, 0);
+        assertEqual('sync sends and closes each transient channel', closed, 2);
+    } finally {
+        globalThis.TimeWherePlatform = previousChromePlatform;
+        globalThis.BroadcastChannel = previousChannel;
+    }
 
     const historyDb = new FakeDB();
     const sensitiveAccessToken = `${['ya', '29'].join('')}.redacted-token-fragment`;
