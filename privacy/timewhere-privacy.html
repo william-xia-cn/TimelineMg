@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>隐私政策 | TimeWhere</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #fff; color: #23292c; font: 1rem/1.75 system-ui, sans-serif; overflow-wrap: anywhere; }
+    main { width: min(100% - 2.5rem, 46rem); margin: 0 auto; padding: 2.5rem 0 3.5rem; }
+    header { padding-bottom: 1.25rem; border-bottom: 2px solid #00776a; }
+    header p { margin: 0.5rem 0; }
+    .product { color: #00665b; font-weight: 700; }
+    .version { color: #545d60; font-size: 0.9rem; }
+    h1 { font-size: 2rem; line-height: 1.25; margin: 0.25rem 0; }
+    h2 { font-size: 1.25rem; line-height: 1.4; margin: 2rem 0 0.5rem; }
+    p, ul { margin: 0.6rem 0; }
+    ul { padding-inline-start: 1.4rem; }
+    li + li { margin-top: 0.5rem; }
+    a { color: #00665b; text-underline-offset: 0.16em; }
+    a:focus-visible { outline: 2px solid #00665b; outline-offset: 3px; }
+    code { background: #edf2f1; padding: 0.1rem 0.25rem; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="product">TimeWhere</p>
+      <h1>隐私政策</h1>
+      <p class="version">生效日期：<time datetime="2026-12-20">2026 年 12 月 20 日</time></p>
+      <p>TimeWhere 用于管理个人学习任务、课表和每日复盘。核心功能不需要 Google 登录；Google Drive 同步、ManageBac 导入和 Cloud MCP 分别由您选择使用。</p>
+    </header>
+
+    <h2>本地保存的数据</h2>
+    <p>任务及备注、日程、课表导入结果、习惯、执行进度、每日总结、提醒偏好和部分运行记录保存在当前浏览器的 IndexedDB 或 Chrome 扩展本地存储中。您选择的本地课表文件在设备上解析，也可以主动导出 JSON 备份。扩展不采集一般网页浏览历史、点击、滚动或按键。</p>
+
+    <h2>ManageBac 私人订阅链接</h2>
+    <p>如果您提供 ManageBac ICS 订阅链接并发起读取，扩展会向对应的 ManageBac 服务请求订阅数据，用于导入学校事件或生成规划任务，不读取您正在浏览的网页。</p>
+    <p><strong>保存的订阅链接可能直接授予订阅访问权限，请勿公开分享。</strong>启用 Google Drive 同步后，保存的 ManageBac 订阅配置（包括私密链接）与导入后的任务、日程可能随 TimeWhere 的同步数据保存到您的 Google Drive。</p>
+
+    <h2>可选的 Google Drive 同步</h2>
+    <p>您连接 Google 后，扩展通过 Chrome Identity 获取授权，跨设备读写您的 Google Drive 中专供 TimeWhere 使用的应用数据文件夹（<code>appDataFolder</code>）。扩展不访问一般 Drive 文件、Gmail、Google Calendar 或 Google Tasks。开启后，扩展可能自动同步，不会对每次上传重复提示。</p>
+    <p>同步文件可以包含任务、备注、进度、计划、分组、日程、习惯、每日总结、部分设置，以及同步时间、设备标识和删除标记。Google 邮箱用于本机连接状态显示；Google 授权凭据、账号显示字段和原始导入文件不写入正常同步文件。</p>
+
+    <h2>需单独授权的 Cloud MCP 试点</h2>
+    <p><strong>仅安装扩展或开启 Drive 同步，不会授权 Cloud MCP。</strong>如果您参与试点并另行绑定 Google 账号、授权 Agent，TimeWhere 的 Cloud MCP 服务会通过 Google Cloud 读取该账号的 TimeWhere 同步文件，向获授权的 Agent 提供任务及可访问的详情（包括备注）。开通写权限的空间还允许获授权的 Agent 修改其中的任务，并将变更写回同一份 Drive 文件。</p>
+    <p>为提供连接及核验操作，服务保存账号与空间绑定、加密授权凭据，以及写入回执和可能含任务数据的加密核验记录；也保留必要的运维记录，例如操作结果和错误类别。Agent 已接收的数据另受该 Agent 服务的数据政策约束。</p>
+    <p>临时授权记录到期即不可用，并由数据库异步清理。写入回执及加密核验记录用于避免重复写入和核查问题，目前没有固定的自动删除期限。运维日志按照托管服务的配置保留。</p>
+
+    <h2>断开、保留与删除</h2>
+    <ul>
+      <li><strong>本机：</strong>在扩展设置中断开 Google 同步会停止本机同步，但保留现有本机数据及 Drive 副本。您可在扩展里删除具体记录，或按 Chrome 的扩展数据管理方式清理本机数据。已导出的备份由您自行保管或删除。</li>
+      <li><strong>Google：</strong>通过 Google 账号的第三方授权管理移除访问权限；需要删除云端同步副本时，另在 Google Drive 中管理 TimeWhere 的应用数据。撤权和删除数据是两个操作。</li>
+      <li><strong>Cloud MCP：</strong>单独断开云端连接会清除服务端保存的 Drive 绑定凭据。Chrome 断开不等于云端撤权，也不会自动删除已产生的服务记录、Drive 副本或 Agent 已接收的数据。服务记录删除请求请通过下方联系方式私下提出，由维护者核实身份和请求范围后处理。</li>
+    </ul>
+
+    <h2>Chrome 权限与用途</h2>
+    <ul>
+      <li><code>identity</code> 和 <code>identity.email</code>：获取可选同步的 Google 授权、识别和显示连接账号。</li>
+      <li><code>alarms</code> 和 <code>notifications</code>：检查、显示本地任务提醒及维护每日总结快照。</li>
+      <li><code>sidePanel</code>：在侧栏显示当前任务及任务操作，提供仪表盘、任务、日历和设置的入口。</li>
+      <li><code>storage</code> 和 <code>unlimitedStorage</code>：支持本地设置、任务、课表、日程、总结及运行记录等数据存储。</li>
+      <li>网络权限用于 Google Drive 同步及读取您配置的 ManageBac 订阅。扩展不从网络加载并执行 JavaScript 或 WebAssembly。</li>
+    </ul>
+
+    <h2>共享与用途限制</h2>
+    <p>开启相应功能后，Google 提供身份授权和 Drive 存储，ManageBac 处理向其订阅服务发出的请求；只有另行授权 Cloud MCP 时，TimeWhere 服务及获授权的 Agent 才参与该路径。TimeWhere 不出售用户数据，不将用户数据用于广告、信用评估或贷款，也不将其用于与已披露功能无关的用途。</p>
+    <p>TimeWhere 对从 Google API 获取的信息的使用和传输遵循 <a href="https://developer.chrome.com/docs/webstore/program-policies/limited-use">Chrome Web Store 用户数据政策的 Limited Use 要求</a>以及 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>。</p>
+    <p>本政策页不加载分析脚本。访问本页时，托管方 GitHub Pages 会为安全目的记录访客 IP 地址，详见 <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub 隐私声明</a>。</p>
+
+    <h2>联系与政策更新</h2>
+    <p>隐私问题或个人数据请求，请在 <a href="https://chromewebstore.google.com/detail/timewhere/bokjekfjghliieopghopibmhjokgkjkb">TimeWhere 的 Chrome Web Store 条目</a>中打开「详情 → 开发者 → 邮箱」，通过邮件私下联系维护者。初次联系只需说明请求类型，不要发送订阅链接、任务正文、密码或授权凭据，也不要把这些信息贴到公开 Issue。</p>
+    <p>如果功能或数据使用方式发生变化，我们会更新本页。涉及新增或不同的数据用途时，将按适用要求另行告知。</p>
+  </main>
+</body>
+</html>
