@@ -412,6 +412,7 @@ gcloud run services update-traffic timewhere-cloud-mcp --project=timewhere --reg
 
 - **部分修改契约。** `timewhere_task_update` 只改 `patch` 明确提供的字段、按规则补齐的空白日期、相应的派生字段和更新时间。截止日与 `deadline` 一致，进度与 `status`、`completed_at` 一致。只改标题、日期或进度不会重新归属任务，也不会重写备注、清单或排程。
 - **开始日与结束日默认同日。** 云端 MCP 创建或修改时，若只填写 `start_date` 或 `due_date`，另一端未传且原本为空才补同一天；已有日期不覆盖。两个都填写时各按原值保存，两个都不传时不补日期。显式传 `null` 是清空，不自动填回。规则只作用于当前写入的手工任务，不回填历史任务，也不改受保护来源的日期。
+- **备注写入。** 手工任务创建接受可选 `notes`，修改接受 `patch.notes`，最多 4096 个 UTF-16 代码单元，原样保存纯文本和链接。修改时省略即保留，空字符串清空，传入文本会替换整段备注；补链接时先读现有内容、合并后带版本提交，不会覆盖其他字段或独立存储的 `description`。`task_get` 回读原文，列表仍不返回备注。不新增权限，不改同步格式。本轮为本地合成验证，部署另行确认。
 - **原地换计划。** 手工任务可显式传 `patch.plan_id`；目标须存在且未删除。原任务 ID 不变，派生学科字段随目标计划更新。若原 Bucket 或标签不属于目标计划，返回 `plan_attachment_conflict`，不会清空附件或上传；来源保护、快照版本检查、幂等与写后校验保持原样。现有客户端整文件并发覆盖的限制仍然存在。
 - **合成回归。** 逐字段比较只改标题、修改或清空截止日、只改进度和原地迁移后的任务；验证其他记录与删除标记不变。覆盖不存在或已删除的计划、Bucket/标签冲突、受保护来源、跨空间请求、过期版本、重复请求和 MCP 输入契约。 在以远端分支为基底的独立提交候选上运行 `npm --prefix services/cloud-mcp test`，49 项通过。
 - **部署记录（2026-12-19，北京时间）。** 仅更新 `timewhere / asia-east1` 的 `timewhere-cloud-mcp`。基于当时线上基线 `15b6ffa` 构建并按摘要更新镜像；Cloud Build ID `d1238b16-c1c3-446b-ac56-34ce9d476ebe`，镜像摘要 `sha256:598c9fbf239faa8e9428f653847c1d143257dec5c0ee30f2b9d3a64dacce11a9`。新修订 `timewhere-cloud-mcp-plan-move-dfa5cead` 承接 100% 流量；回滚点为 `timewhere-cloud-mcp-task-notes-15b6ffa`。服务回滚只切换流量，不撤销已写入的任务关联。未更新授权服务、Chrome 控件或 Desktop。

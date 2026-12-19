@@ -13,6 +13,8 @@ P1 服务通过 Streamable HTTP 提供四个工具。
 
 `timewhere_task_create` 和 `timewhere_task_update` 都接受 `start_date`（开始日）和 `due_date`（结束日/截止日）。只填写一个日期时，另一端未传且原本为空才补为同一天；已有值不覆盖，两个日期都不传就不补。两个都填时按原值保存，显式传 `null` 表示清空。
 
+手工任务可在创建时提交 `notes`，或用 `patch.notes` 替换备注（最多 4096 个 UTF-16 代码单元）。备注和链接按原文保存并由 `timewhere_task_get` 返回。省略保持不变，空字符串清空；追加链接前应先读取并合并现有备注。独立存储的 `description` 不随备注更新。
+
 ## 本机开发与测试
 
 需要 Node.js 22 或更新版本。在仓库根目录执行以下命令。

@@ -11,6 +11,7 @@ import { observeTaskWrite, type WriteLogger } from './write-observability.js';
 const fields = { idempotency_key: z.string().min(1).max(128) };
 const version = { expected_snapshot_version: z.string().regex(/^[A-Za-z0-9_-]{43}$/) };
 const title = z.string().trim().min(1).max(200);
+const notes = z.string().max(4096).optional().describe('Task notes as plain text, including links. On update, omit to preserve or send an empty string to clear.');
 const date = z.iso.date().nullable();
 const dateFields = {
     start_date: date.optional().describe('Start date; if only this date is provided and the due date is empty, use the same date.'),
@@ -18,9 +19,9 @@ const dateFields = {
 };
 const progress = z.enum(['not_started', 'in_progress', 'completed']);
 const id = z.union([z.string().min(1).max(160), z.number().int().safe()]);
-export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, ...dateFields });
+export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, notes, ...dateFields });
 export const patchTaskInput = detailInput.extend({ ...fields, ...version, patch: z.strictObject({
-    title: title.optional(), progress: progress.optional(), plan_id: id.optional(), ...dateFields
+    title: title.optional(), progress: progress.optional(), plan_id: id.optional(), notes, ...dateFields
 }).refine(p => Object.keys(p).length > 0) });
 export const transitionInput = detailInput.extend({ ...fields, ...version });
 export const deleteTaskInput = transitionInput.extend({ user_confirmed: z.literal(true) });
@@ -125,7 +126,7 @@ function mutate(doc: Snapshot, command: Command, now: string) {
                 start_date: null, due_date: null, deadline: null, ...dateChanges(command.input),
                 subject: plan.subject ?? null, bucket_id: null, arranged_date: null,
                 progress: 'not_started', status: 'pending', completed_at: null, priority: 'medium', source: 'manual',
-                readonly: false, notes: '', labels: [], checklist: [], schedule_time: null, duration: 45,
+                readonly: false, notes: command.input.notes ?? '', labels: [], checklist: [], schedule_time: null, duration: 45,
                 created_at: now, updated_at: now };
             recovery = { kind: command.kind, taskId, record };
         } else {
