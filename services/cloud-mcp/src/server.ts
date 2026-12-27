@@ -59,22 +59,22 @@ export async function toolResult(run: () => Promise<Record<string, unknown>>) {
     }
 }
 
-export function registerReadTools(server: McpServer, queries: Queries, caller: Caller,
-    includeSnapshotVersion: boolean | ((spaceId: string) => boolean) = false) {
+export function registerReadTools(server: McpServer, queries: Queries, caller: Caller, writableSpace?: string) {
     const hints = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
     server.registerTool('timewhere_spaces_list', {
-        description: 'List TimeWhere spaces you can query.', inputSchema: z.strictObject({}), annotations: hints
-    }, () => toolResult(() => queries.spaces(caller)));
+        description: 'List your TimeWhere spaces. Use task_access and the available tools to determine whether tasks can be changed; permissions lists OAuth scopes only.',
+        inputSchema: z.strictObject({}), annotations: hints
+    }, () => toolResult(() => queries.spaces(caller, writableSpace)));
     server.registerTool('timewhere_space_status', {
-        description: 'Read the cloud sync document status for a TimeWhere space.', inputSchema: spaceInput, annotations: hints
-    }, input => toolResult(() => queries.status(caller, input.space_id)));
+        description: 'Read the sync status and task access (read or read_write) for your TimeWhere space.',
+        inputSchema: spaceInput, annotations: hints
+    }, input => toolResult(() => queries.status(caller, input.space_id, writableSpace)));
     server.registerTool('timewhere_tasks_list', {
         description: 'List tasks from the latest synced TimeWhere document.', inputSchema: listInput, annotations: hints
     }, input => toolResult(() => queries.list(caller, input)));
     server.registerTool('timewhere_task_get', {
         description: 'Read one synced TimeWhere task.', inputSchema: detailInput, annotations: hints
-    }, input => toolResult(() => queries.get(caller, input, typeof includeSnapshotVersion === 'function'
-        ? includeSnapshotVersion(input.space_id) : includeSnapshotVersion)));
+    }, input => toolResult(() => queries.get(caller, input, input.space_id === writableSpace)));
 }
 
 function registerWriteTools(server: McpServer, writes: TaskWrites, caller: Caller) {
@@ -109,7 +109,7 @@ async function serveMcp(req: IncomingMessage, res: ServerResponse, { queries, wr
     const body = await readJson(req);
     const server = new McpServer({ name: 'timewhere-cloud-mcp', version: '0.1.0' });
     const writableSpace = await writes?.availableSpace(caller);
-    registerReadTools(server, queries, caller, id => id === writableSpace);
+    registerReadTools(server, queries, caller, writableSpace);
     if (writes && writableSpace) registerWriteTools(server, writes, caller);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once('close', () => { void server.close().catch(() => {}); });

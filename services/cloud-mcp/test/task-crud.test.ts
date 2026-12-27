@@ -56,7 +56,10 @@ function setup(t: TestContext) {
     const writes = new PrototypeTaskWrites(store, snapshots, sync.hashValue, () => after);
     async function connect(caller = writer) {
         const server = new McpServer({ name: 'synthetic-cloud-crud', version: '0.1.0' });
-        registerReadTools(server, queries, caller, true);
+        const writableSpace = caller.scopes.includes('tasks.write')
+            ? [...spaces.values()].find(space => space.ownerSubject === caller.subject && space.grants.some(grant =>
+                grant.clientId === caller.clientId && grant.scopes.includes('tasks.write')))?.id : undefined;
+        registerReadTools(server, queries, caller, writableSpace);
         registerPrototypeWrites(server, writes, caller);
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
         const client = new Client({ name: 'synthetic-acceptance', version: '0.1.0' });

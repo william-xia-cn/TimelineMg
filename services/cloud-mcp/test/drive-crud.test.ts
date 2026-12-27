@@ -162,6 +162,7 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
             const lookup = { space_id: data.space_id, task_id: added.task_id };
             const found = await call('timewhere_task_get', lookup);
             assert.equal(found.snapshot_version, added.snapshot_version);
+            assert.equal((found.task as unknown as Record<string, unknown>).duration, 45);
             const missingPlan = await call('timewhere_task_update', { ...lookup, expected_snapshot_version: found.snapshot_version,
                 idempotency_key: 'missing-plan', patch: { plan_id: 99 } });
             assert.equal(missingPlan.reason, 'plan_not_found');
@@ -280,6 +281,91 @@ test('MCP creates and updates literal notes only in the bound writable space', a
     assert.equal(s.transport.writes, 0);
     assert.equal(s.transports.get('c')!.writes, 0);
     assert.doesNotMatch(JSON.stringify(events), /example\.invalid|Existing notes/);
+});
+
+test('MCP duration accepts bounded whole minutes and survives readback and client sync', async t => {
+    const s = setup();
+    const transport = s.transports.get('b')!;
+    const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
+    const http = createCloudMcp({ origin: 'http://127.0.0.1', issuer: 'https://fixture.invalid', queries,
+        connections: new Connections(s.store, s.google, s.vault), store: s.store, writes: s.writer(['b']),
+        verify: async () => s.b });
+    http.listen(0, '127.0.0.1');
+    await once(http, 'listening');
+    t.after(() => { http.closeAllConnections(); http.close(); });
+    const client = new Client({ name: 'fixture', version: '1' });
+    t.after(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${(http.address() as { port: number }).port}/mcp`),
+        { requestInit: { headers: { Authorization: 'Bearer fixture' } } }));
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name: 'timewhere_task_' + name, arguments: args });
+    const catalog = (await client.listTools()).tools;
+    const createSchema = catalog.find(tool => tool.name === 'timewhere_task_create')?.inputSchema;
+    const patchSchema = catalog.find(tool => tool.name === 'timewhere_task_update')?.inputSchema.properties?.patch as
+        { properties?: Record<string, unknown> } | undefined;
+    for (const schema of [createSchema?.properties?.duration, patchSchema?.properties?.duration]) {
+        assert.ok(schema);
+        assert.deepEqual({ ...schema as object, description: undefined },
+            { type: 'integer', minimum: 5, maximum: 480, description: undefined });
+    }
+    const initial = JSON.parse(transport.bytes.toString());
+    const createArgs = { ...data, space_id: 'pilot-b', duration: 90, notes: 'Keep this note' };
+    const invalidDurations = [0, 4, 481, 90.5, '90', null];
+    for (const duration of invalidDurations) {
+        assert.equal((await call('create', { ...createArgs, duration })).isError, true);
+    }
+    assert.equal(transport.writes, 0);
+    const createReply = await call('create', createArgs);
+    assert.notEqual(createReply.isError, true);
+    const created = createReply.structuredContent as { task_id: string; snapshot_version: string };
+    const target = { space_id: createArgs.space_id, task_id: created.task_id };
+    const read = async () => (await call('get', target)).structuredContent as
+        { status: string; task: { duration: number; [field: string]: unknown }; snapshot_version: string };
+    const added = await read();
+    assert.equal(added.status, 'ok');
+    assert.equal(added.task.duration, 90);
+    assert.deepEqual((await call('create', createArgs)).structuredContent, { ...created, replayed: true });
+    assert.deepEqual((await call('create', { ...createArgs, duration: 95 })).structuredContent,
+        { status: 'error', reason: 'idempotency_conflict' });
+    const flags = { ...target, expected_snapshot_version: added.snapshot_version, idempotency_key: 'duration-update' };
+    for (const duration of invalidDurations) {
+        assert.equal((await call('update', { ...flags, patch: { duration } })).isError, true);
+    }
+    assert.deepEqual((await call('update', { ...flags, task_id: 'mb', patch: { duration: 90 } })).structuredContent,
+        { status: 'error', reason: 'source_task_readonly' });
+    assert.equal(transport.writes, 1);
+
+    const command = { ...flags, patch: { duration: 125 } };
+    const changed = await call('update', command);
+    assert.notEqual(changed.isError, true);
+    assert.deepEqual((await call('update', command)).structuredContent,
+        { ...changed.structuredContent as { status: string }, replayed: true });
+    assert.deepEqual((await call('update', { ...command, patch: { duration: 135 } })).structuredContent,
+        { status: 'error', reason: 'idempotency_conflict' });
+    assert.deepEqual((await call('update', { ...command, idempotency_key: 'other-editor' })).structuredContent,
+        { status: 'error', reason: 'snapshot_conflict' });
+    const updated = await read();
+    assert.deepEqual(updated.task, { ...added.task, duration: 125, updated_at: updated.task.updated_at });
+    assert.notEqual((await call('update', { ...target, idempotency_key: 'rename',
+        expected_snapshot_version: updated.snapshot_version, patch: { title: 'Renamed' } })).isError, true);
+    assert.equal((await read()).task.duration, 125);
+    assert.equal(transport.writes, 3);
+
+    const cloud = JSON.parse(transport.bytes.toString());
+    const key = 'tasks:' + target.task_id;
+    assert.equal(cloud.entities[key].hash, sync.hashValue(cloud.entities[key].record));
+    assert.equal(sync.validateSyncDocument(cloud), true);
+    const localPlan = sync.planSyncMerge(initial, cloud);
+    const clientTasks = new Map<string, { id: string; duration: number }>();
+    const settings = new Map<string, unknown>();
+    await sync.applyMergePlanToLocal({
+        tasks: { get: async (id: string) => clientTasks.get(id), put: async (task: { id: string; duration: number }) => clientTasks.set(task.id, task) },
+        getSetting: async (key: string) => settings.get(key), setSetting: async (key: string, value: unknown) => settings.set(key, value)
+    }, localPlan, cloud);
+    assert.deepEqual(clientTasks.get(target.task_id), cloud.entities[key].record);
+    assert.equal(clientTasks.get(target.task_id)?.duration, 125);
+    assert.equal(s.transport.writes, 0);
+    assert.equal(s.transports.get('c')!.writes, 0);
 });
 
 test('Drive journals replay across instances, reject conflicting keys, and keep unverified uploads blocked', async () => {
@@ -610,7 +696,7 @@ test('write configuration keeps legacy A, defaults B/C to read-only, and rejects
     assert.throws(() => pilotWriteGrants({ ...both, TIMEWHERE_PILOT_B_WRITE_FILE_ID: '../fixture-file-b' }), /binding/);
 });
 
-test('HTTP catalog and version metadata belong only to the enabled owner, including after one space is disabled', async t => {
+test('HTTP task access, write tools and version metadata agree with the current space write grant', async t => {
     const s = setup();
     const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
     const options = { origin: 'http://127.0.0.1', issuer: 'https://fixture.invalid', queries,
@@ -628,13 +714,31 @@ test('HTTP catalog and version metadata belong only to the enabled owner, includ
         try {
             const tools = (await client.listTools()).tools.map(tool => tool.name);
             assert.equal(tools.length, writable ? 11 : 4);
+            for (const verb of ['create', 'update', 'delete', 'start', 'complete', 'reopen']) {
+                assert.equal(tools.includes('timewhere_task_' + verb), writable);
+            }
             const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
-            const response = await call('timewhere_task_get', { space_id: 'pilot-' + suffix, task_id: 'mb' });
+            const own = 'pilot-' + suffix;
+            const foreign = suffix === 'a' ? 'pilot-b' : 'pilot-a';
+            const task_access = writable ? 'read_write' : 'read';
+            const listing = await call('timewhere_spaces_list', {});
+            assert.deepEqual(listing.structuredContent, { status: 'ok', spaces: [{ space_id: own, alias: own,
+                timezone: 'UTC', connected: true, permissions: ['tasks.read'], task_access }] });
+            const status = await call('timewhere_space_status', { space_id: own });
+            assert.notEqual(status.isError, true);
+            const spaceStatus = status.structuredContent as Record<string, unknown>;
+            assert.equal(spaceStatus.task_access, task_access);
+            assert.deepEqual(spaceStatus.permissions, ['tasks.read']);
+            const before = s.driveCalls();
+            const deniedStatus = await call('timewhere_space_status', { space_id: foreign });
+            assert.deepEqual(deniedStatus.structuredContent, { status: 'error', reason: 'access_denied' });
+            assert.equal(s.driveCalls(), before);
+            const response = await call('timewhere_task_get', { space_id: own, task_id: 'mb' });
             assert.notEqual(response.isError, true);
             const detail = response.structuredContent as Record<string, unknown> | undefined;
             assert.equal(typeof detail?.snapshot_version, writable ? 'string' : 'undefined');
             if (writable) {
-                const denied = await call('timewhere_task_create', { ...data, space_id: suffix === 'a' ? 'pilot-b' : 'pilot-a' });
+                const denied = await call('timewhere_task_create', { ...data, space_id: foreign });
                 assert.deepEqual(denied.structuredContent, { status: 'error', reason: 'access_denied' });
             }
         } finally { await client.close(); }

@@ -4,16 +4,34 @@ P1 服务通过 Streamable HTTP 提供四个工具。
 
 | 工具 | 输入 | 输出 |
 | --- | --- | --- |
-| `timewhere_spaces_list` | 空对象 | 当前操作者和客户端获准读取的自有空间 |
-| `timewhere_space_status` | `space_id` | 云端文档时间、Drive 文件更新时间、读取时间、空间权限和时区 |
+| `timewhere_spaces_list` | 空对象 | 当前操作者和客户端获准读取的自有空间及任务访问能力 |
+| `timewhere_space_status` | `space_id` | 云端文档时间、Drive 文件更新时间、读取时间、空间权限、时区及任务访问能力 |
 | `timewhere_tasks_list` | `space_id`，可选 `progress`、`date_from`、`date_to`、`plan_id`、`source`、`limit`、`cursor` | 任务摘要和 `next_cursor` |
 | `timewhere_task_get` | `space_id`、`task_id` | 任务详情 |
 
 日期范围按截止日计算，边界包含当天。有日期过滤时排除无截止日的任务。翻页须保持原筛选条件及页大小。若返回 `stale_cursor`，从第一页重新查询。备注与描述需要 `tasks.notes.read`。结果以已上传到 Google Drive 的文档为准。
 
+`task_access` 为 `read`（只读）或 `read_write`（可读写），由开放写工具的同一资格检查决定。`permissions` 仍列 OAuth 权限，不用于推断任务写入能力；`["tasks.read"]` 也可能对应 `read_write`。兼容旧服务时，以核验后的连接实际提供的写工具为准。可读写不保证单次写入成功，仍须通过实时安全检查。
+
 `timewhere_task_create` 和 `timewhere_task_update` 都接受 `start_date`（开始日）和 `due_date`（结束日/截止日）。只填写一个日期时，另一端未传且原本为空才补为同一天；已有值不覆盖，两个日期都不传就不补。两个都填时按原值保存，显式传 `null` 表示清空。
 
 手工任务可在创建时提交 `notes`，或用 `patch.notes` 替换备注（最多 4096 个 UTF-16 代码单元）。备注和链接按原文保存并由 `timewhere_task_get` 返回。省略保持不变，空字符串清空；追加链接前应先读取并合并现有备注。独立存储的 `description` 不随备注更新。
+
+手工任务可在创建时传 `duration`，或用 `patch.duration` 单独修改。单位为分钟，只接受 `5–480` 的整数；创建省略时仍是固定 `45`，不读取客户端默认时长设置，更新省略时保留原值。不自动从标题或备注推断。时长写入沿用版本校验、写锁、幂等与回读，不改变同步记录格式。
+
+### 任务字段对照
+
+下表的云端契约适用于获得写资格的 A/B/C；各空间使用同一套 schema，不各自放宽权限。Desktop MCP 是 `codex/mdp-agent-interface` 的实现参考，当前云端分支不含该 stdio 入口。Planner 表示 Chrome 与 Electron 共用的本地任务界面或排程。
+
+| 字段 | 云端 MCP（本地候选） | Desktop MCP 参考实现与 Planner |
+| --- | --- | --- |
+| `title`、`plan_id`、`start_date`、`due_date`、`notes` | 创建、修改；原地迁移及日期补齐按上述规则 | Desktop 可创建和修改，创建须有截止日；Planner 经本地任务与计划操作维护。 |
+| `duration` | 创建、修改；详情回读 | Desktop 创建接受数值并给出 `45` 回退，更新允传但没有相同的范围校验；Planner 详情时长输入声明 `5–480`，本地新增入口可能采用配置值。 |
+| `progress` | 创建固定 `not_started`；可用补丁或开始、完成、重开操作修改，服务维护 `status` 和 `completed_at` | Desktop 同样固定创建状态并提供修改；Planner 可操作进度。 |
+| `priority`、`bucket_id`、`schedule_time`、`checklist`、`labels` | 详情可读，不能通过云端创建/更新传入；新建仍保留原默认值 | Desktop 支持创建和修改；Planner 可编辑。Bucket 和标签依赖所属 Plan；清单可能含客户端附加字段，不能安全地把详情投影当作全量写回。 |
+| `arranged_date` | 详情可读，不能创建/修改；不等于 `start_date` | Desktop 创建 schema 未开放，更新允许；本地排程可维护。 |
+| `description` | 详情可读，不能直接写。与 `notes` 分别存储，读取时仅在对应字段缺失时回退到另一字段 | Desktop 允许传入两字段；Planner 主要编辑 `notes`，也能显示旧描述里的链接。 |
+| 系统与来源字段 | `id`、时间戳、`status`、兼容字段 `deadline`、派生学科、来源标识、只读标记及同步元数据不作为自由补丁字段 | 不从本地实现继承额外写权限。云端对 ManageBac 仍只允许进度更新，其他来源/只读任务继续受保护。 |
 
 ## 本机开发与测试
 

@@ -157,19 +157,20 @@ export class Queries {
         return cursor.offset;
     }
 
-    private publicSpace(space: Space, caller: Caller) {
+    private publicSpace(space: Space, caller: Caller, writableSpace?: string) {
         return {
             space_id: space.id, alias: space.alias, timezone: space.timezone,
-            permissions: permissions(space, caller), connected: Boolean(space.binding)
+            permissions: permissions(space, caller), connected: Boolean(space.binding),
+            task_access: space.id === writableSpace ? 'read_write' : 'read'
         };
     }
 
-    async spaces(caller: Caller) {
+    async spaces(caller: Caller, writableSpace?: string) {
         return {
             status: 'ok',
             spaces: (await this.store.listOwnedSpaces(caller.subject))
                 .filter(space => permissions(space, caller).includes('tasks.read'))
-                .map(space => this.publicSpace(space, caller))
+                .map(space => this.publicSpace(space, caller, writableSpace))
         };
     }
 
@@ -197,9 +198,9 @@ export class Queries {
         };
     }
 
-    async status(caller: Caller, id: string) {
+    async status(caller: Caller, id: string, writableSpace?: string) {
         const snapshot = await this.snapshot(caller, id);
-        return { ...snapshot.metadata, ...this.publicSpace(snapshot.space, caller) };
+        return { ...snapshot.metadata, ...this.publicSpace(snapshot.space, caller, writableSpace) };
     }
 
     async list(caller: Caller, input: z.infer<typeof listInput>) {
