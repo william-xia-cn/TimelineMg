@@ -6,13 +6,15 @@ import type { PilotWriteGrant } from './pilot-write-config.js';
 import { detailInput, snapshotDigest, spaceInput } from './tasks.js';
 import { requireSpace, ServiceError, type Caller, type CredentialVault, type Space, type Store } from './types.js';
 import type { WriteJournal, WriteReceipt } from './write-journal.js';
-import { observeTaskWrite, type WriteLogger } from './write-observability.js';
+import { observeTaskWrite, observeWritePhase, type WriteLogger, type WritePhase } from './write-observability.js';
 
 const fields = { idempotency_key: z.string().min(1).max(128) };
 const version = { expected_snapshot_version: z.string().regex(/^[A-Za-z0-9_-]{43}$/) };
 const title = z.string().trim().min(1).max(200);
 const notes = z.string().max(4096).optional().describe('Task notes as plain text, including links. On update, omit to preserve or send an empty string to clear.');
 const defaultDuration = 45;
+const recoveryDeadlineMs = 40000;
+const recoveryReadLimitMs = 5000;
 const duration = z.number().int().min(5).max(480).optional()
     .describe('Planned duration in whole minutes. On create, omit for 45 minutes; on update, omit to preserve.');
 const date = z.iso.date().nullable();
@@ -231,13 +233,18 @@ export class TaskWrites {
     }
 
     private async write(caller: Caller, command: Command) {
+        const started = performance.now();
         const spaceId = command.input.space_id;
+        const phase = <T>(name: WritePhase, run: () => Promise<T>) =>
+            observeWritePhase(spaceId, command.kind, name, run, this.writeLogger);
+        const remaining = () => Math.floor(recoveryDeadlineMs - (performance.now() - started));
         const { space, binding } = await this.authorize(caller, spaceId);
         const key = snapshotDigest(stableJson([caller.subject, caller.clientId, space.generation, binding.fileId, command.input.idempotency_key]));
         // A verified delete necessarily matched its recorded pre-write snapshot. Reconstruct that request so old receipts still work.
         const verifiedFingerprint = command.kind === 'delete' ? (before: string) =>
             snapshotDigest(stableJson({ ...command, input: { ...command.input, expected_snapshot_version: before } })) : undefined;
-        const replay = await this.journal.acquire(spaceId, key, snapshotDigest(stableJson(command)), verifiedFingerprint);
+        const replay = await phase('acquire', () =>
+            this.journal.acquire(spaceId, key, snapshotDigest(stableJson(command)), verifiedFingerprint));
         if (replay) return this.verifyReplay(caller, command, space, binding, replay);
         let pending = false;
         try {
@@ -254,24 +261,59 @@ export class TaskWrites {
             const candidate = Buffer.from(JSON.stringify(doc));
             const after = snapshotDigest(candidate);
             const encrypted = await this.vault.encrypt('task-write:' + spaceId + ':' + key, JSON.stringify(recovery));
-            pending = true;
-            await this.journal.prepare(spaceId, key, { before, after, recovery: encrypted });
-            try {
+            const evidence = { before, after, recovery: encrypted };
+            const assertCurrentBinding = async () => {
                 const current = await this.authorize(caller, spaceId);
-                if (current.space.generation !== space.generation) throw new ServiceError('connection_changed');
-                const head = await this.google.syncFileContent(binding.fileId, access);
-                if (head.revision !== base.revision || head.checksum !== base.checksum) throw new ServiceError('snapshot_conflict');
+                if (current.space.generation !== space.generation || current.binding.fileId !== binding.fileId) {
+                    throw new ServiceError('connection_changed');
+                }
+            };
+            pending = true;
+            await phase('prepare', () => this.journal.prepare(spaceId, key, evidence));
+            try {
+                await phase('preflight', async () => {
+                    await assertCurrentBinding();
+                    const head = await this.google.syncFileContent(binding.fileId, access);
+                    if (head.revision !== base.revision || head.checksum !== base.checksum) throw new ServiceError('snapshot_conflict');
+                });
             } catch (error) {
                 await this.journal.cancelBeforeUpload(spaceId, key);
                 throw new ConfirmedNotSent(error);
             }
             // The check is not an atomic precondition on Drive. Never retry a possibly dispatched upload.
-            await this.google.replaceBoundSyncFile(binding.fileId, access, candidate);
-            const verified = await this.google.downloadSyncFile(binding.fileId, access);
-            if (!candidate.equals(verified)) throw new ServiceError('write_review_required');
+            let verified: Buffer;
+            let recovered = false;
+            try {
+                await phase('upload', () => this.google.replaceBoundSyncFile(binding.fileId, access, candidate));
+                verified = await phase('read_back', () => this.google.downloadSyncFile(binding.fileId, access));
+            } catch (error) {
+                if (!transientDriveFailure(error) || remaining() <= 0) throw error;
+                verified = await phase('recovery_read', async () => {
+                    await assertCurrentBinding();
+                    const budget = Math.min(recoveryReadLimitMs, remaining());
+                    if (budget <= 0) throw new ServiceError('write_review_required');
+                    return this.google.downloadSyncFile(binding.fileId, access, AbortSignal.timeout(budget));
+                });
+                recovered = true;
+            }
+            await phase('compare', async () => {
+                if (!candidate.equals(verified)) throw new ServiceError('write_review_required');
+                if (recovered) {
+                    await assertCurrentBinding();
+                    if (remaining() <= 0) throw new ServiceError('write_review_required');
+                }
+            });
             const receipt = { status: 'ok' as const, space_id: spaceId, task_id: taskId,
                 snapshot_version: after, cloud_updated_at: now };
-            await this.journal.complete(spaceId, key, receipt);
+            try {
+                await phase('complete', () => this.journal.complete(spaceId, key, receipt, evidence));
+            } catch (error) {
+                // Only return success if the original atomic commit already succeeded.
+                if (remaining() <= 0 || !await phase('confirm_receipt', async () => {
+                    await assertCurrentBinding();
+                    return remaining() > 0 && await this.journal.confirmed(spaceId, key, receipt);
+                })) throw error;
+            }
             return { ...receipt, replayed: false };
         } catch (error) {
             if (error instanceof ConfirmedNotSent) throw error.cause;
@@ -284,4 +326,9 @@ export class TaskWrites {
 
 class ConfirmedNotSent extends Error {
     constructor(override readonly cause: unknown) { super('write_not_sent'); }
+}
+
+function transientDriveFailure(error: unknown) {
+    return error instanceof ServiceError &&
+        ['upstream_timeout', 'upstream_unavailable', 'drive_unavailable'].includes(error.reason);
 }

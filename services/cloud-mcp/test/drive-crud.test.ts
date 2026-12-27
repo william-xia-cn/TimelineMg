@@ -34,6 +34,7 @@ function firestoreDouble() {
     type Ref = { key: string; collection(name: string): Collection };
     type Collection = { doc(id: string): Ref };
     const docs = new Map<string, Record<string, unknown>>();
+    const hooks = { beforeCommit: (_next: typeof docs) => {}, afterCommit: (_next: typeof docs) => {} };
     const collection = (prefix: string): Collection => ({ doc: id => ({
         key: prefix + '/' + id, collection: name => collection(prefix + '/' + id + '/' + name)
     }) });
@@ -50,18 +51,20 @@ function firestoreDouble() {
                 update(ref: Ref, fields: Record<string, unknown>) { next.set(ref.key, { ...next.get(ref.key), ...fields }); },
                 delete(ref: Ref) { next.delete(ref.key); }
             });
+            hooks.beforeCommit(next);
             docs.clear();
             for (const [key, value] of next) docs.set(key, value);
+            hooks.afterCommit(next);
             return result;
         });
         queue = run.then(() => {}, () => {});
         return run;
     } } as unknown as Firestore;
-    return { db, docs };
+    return { db, docs, hooks };
 }
 
 function setup(writeLogger: WriteLogger = () => {}) {
-    const { db, docs } = firestoreDouble();
+    const { db, docs, hooks } = firestoreDouble();
     const a: Caller = { subject: pilotSubject('fixture-a'), clientId: CODEX_CLIENT, scopes: ['tasks.read'] };
     const b: Caller = { ...a, subject: pilotSubject('fixture-b') };
     const c: Caller = { ...a, subject: pilotSubject('fixture-c') };
@@ -77,8 +80,9 @@ function setup(writeLogger: WriteLogger = () => {}) {
         consumeAttempt: unused, connect: unused, disconnect: unused };
     const vault: CredentialVault = { encrypt: async () => 'sealed-synthetic', decrypt: async spaceId => spaceId };
     const transports = new Map(['a', 'b', 'c'].map(suffix => [suffix, {
-        bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, downloads: 0, downloadStatus: 200, onVersion: () => {},
-        onUpload: (): void | Promise<void> => {}, listedId: 'fixture-file-' + suffix
+        bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, downloads: 0, downloadStatus: 200,
+        onDownload: (_signal?: AbortSignal | null) => {}, onVersion: () => {},
+        onUpload: (): void | Promise<void> => {}, uploadStatus: 200, listedId: 'fixture-file-' + suffix
     }]));
     let driveCalls = 0;
     const google = new Google({ clientId: 'fixture', clientSecret: 'fixture', redirectUri: 'https://example.invalid',
@@ -100,6 +104,7 @@ function setup(writeLogger: WriteLogger = () => {}) {
             if (url.pathname === '/drive/v3/files/' + file && method === 'GET') {
                 if (url.searchParams.get('alt') === 'media') {
                     transport.downloads++;
+                    transport.onDownload(init?.signal);
                     return transport.downloadStatus === 200 ? new Response(new Uint8Array(transport.bytes)) :
                         Response.json({}, { status: transport.downloadStatus });
                 }
@@ -115,7 +120,7 @@ function setup(writeLogger: WriteLogger = () => {}) {
             transport.bytes = Buffer.from(init?.body as Uint8Array);
             transport.version++;
             await transport.onUpload();
-            return Response.json({ id: file });
+            return Response.json({ id: file }, { status: transport.uploadStatus });
         } });
     const writer = (enabled = ['a']) => {
         const env = Object.fromEntries(enabled.flatMap(suffix => {
@@ -124,7 +129,7 @@ function setup(writeLogger: WriteLogger = () => {}) {
         }));
         return new TaskWrites(pilotWriteGrants(env), store, google, vault, new FirestoreWriteJournal(db), undefined, writeLogger);
     };
-    return { a, b, c, docs, writer, transport: transports.get('a')!, transports, spaces, google, vault, store, driveCalls: () => driveCalls };
+    return { a, b, c, docs, hooks, writer, transport: transports.get('a')!, transports, spaces, google, vault, store, driveCalls: () => driveCalls };
 }
 const data = { space_id: 'pilot-a', plan_id: 1, title: 'New', idempotency_key: 'create' };
 const create = { kind: 'create', input: data } as const;
@@ -375,18 +380,101 @@ test('Drive journals replay across instances, reject conflicting keys, and keep 
     assert.equal((await s.writer().execute(s.a, create)).task_id, first.task_id);
     await assert.rejects(s.writer().execute(s.a, { ...create, input: { ...data, title: 'Different' } }), reason('idempotency_conflict'));
     assert.equal(s.transport.writes, 1);
-    s.transport.onUpload = () => { throw Error('response lost'); };
+    const beforeSecond = s.transport.bytes;
+    s.transport.onUpload = () => { s.transport.bytes = beforeSecond; throw Error('response lost'); };
     const second = { ...create, input: { ...data, idempotency_key: 'second' } };
     await assert.rejects(s.writer().execute(s.a, second), reason('write_review_required'));
     await assert.rejects(s.writer().execute(s.a, second), reason('write_review_required'));
     await assert.rejects(s.writer().execute(s.a, { ...create, input: { ...data, idempotency_key: 'third' } }), reason('write_review_required'));
     assert.equal(s.transport.writes, 2);
     assert.doesNotMatch(JSON.stringify([...s.docs]), /Protected|New|fixture-file/);
-    assert.deepEqual(events.map(({outcome, reason, alert}) => [outcome, reason, alert]), [
+    assert.deepEqual(events.filter(event => event.event === 'task_write_result').map(({outcome, reason, alert}) => [outcome, reason, alert]), [
         ['verified', undefined, undefined], ['replayed', undefined, undefined], ['failed', 'idempotency_conflict', undefined],
         ...Array.from({length: 3}, () => ['failed', 'write_review_required', 'review_required'])
     ]);
     assert.doesNotMatch(JSON.stringify(events), /New|fixture-file|response lost|sealed-synthetic|task_id|snapshot_version/);
+});
+
+test('one same-request recovery read confirms an upload response loss or transient read-back failure', async t => {
+    for (const mode of ['upload', 'upload_503', 'read_back'] as const) await t.test(mode, async () => {
+        const events: Parameters<WriteLogger>[0][] = [];
+        const s = setup(event => events.push(event));
+        if (mode === 'upload') s.transport.onUpload = () => { throw Error('hidden upstream details'); };
+        if (mode === 'upload_503') s.transport.uploadStatus = 503;
+        s.transport.onDownload = signal => {
+            if (mode === 'read_back' && s.transport.downloads === 2) throw Error('hidden upstream details');
+            if (s.transport.downloads === (mode === 'read_back' ? 3 : 2)) assert.ok(signal && !signal.aborted);
+        };
+        const created = await s.writer().execute(s.a, create);
+        assert.equal(created.snapshot_version, snapshotDigest(s.transport.bytes));
+        assert.equal(s.transport.writes, 1);
+        assert.equal(s.transport.downloads, mode === 'read_back' ? 3 : 2);
+        assert.equal(s.docs.has('timewhereMcpWriteLocks/pilot-a'), false);
+        assert.deepEqual(events.filter(e => e.event === 'task_write_phase_failure').map(e => [e.phase, e.reason]),
+            [[mode === 'read_back' ? 'read_back' : 'upload', mode === 'upload_503' ? 'drive_unavailable' : 'upstream_unavailable']]);
+        assert.doesNotMatch(JSON.stringify(events), /hidden upstream details|fixture-file|snapshot_version|task_id/);
+        assert.equal((await s.writer().execute(s.a, create)).replayed, true);
+        assert.equal(s.transport.writes, 1);
+    });
+});
+
+test('recovery fails closed on changed binding, changed lock/evidence, third snapshot or second read failure', async t => {
+    for (const mode of ['binding', 'lock', 'evidence', 'third', 'read_error'] as const) await t.test(mode, async () => {
+        const s = setup();
+        const lock = 'timewhereMcpWriteLocks/pilot-a';
+        s.transport.onUpload = () => {
+            if (mode === 'binding') {
+                const space = s.spaces.get('pilot-a')!;
+                s.spaces.set('pilot-a', { ...space, generation: space.generation + 1 });
+            }
+            if (mode === 'lock') s.docs.get(lock)!.key = 'different-owner';
+            if (mode === 'evidence') s.docs.get(lock + '/operations/' + s.docs.get(lock)!.key)!.after = 'other';
+            if (mode === 'third') s.transport.bytes = Buffer.from(JSON.stringify({ ...fixture(), extra: 1 }));
+            if (mode === 'read_error') s.transport.downloadStatus = 503;
+            throw Error('lost response');
+        };
+        await assert.rejects(s.writer().execute(s.a, create), reason('write_review_required'));
+        assert.equal(s.transport.writes, 1);
+        assert.equal(s.transport.downloads, mode === 'binding' ? 1 : 2);
+        assert.equal(s.docs.get(lock)?.status, 'pending');
+        assert.ok([...s.docs.values()].every(row => row.status === 'pending'));
+        await assert.rejects(s.writer().execute(s.a, create), reason('write_review_required'));
+        assert.equal(s.transport.writes, 1);
+    });
+});
+
+test('an ambiguous completion only succeeds when the original atomic commit is readable', async t => {
+    for (const committed of [true, false]) await t.test(String(committed), async () => {
+        const s = setup();
+        let failures = 0;
+        s.hooks[committed ? 'afterCommit' : 'beforeCommit'] = next => {
+            if (!failures && [...next.values()].some(row => row.status === 'verified')) {
+                failures++;
+                throw Error('hidden Firestore error');
+            }
+        };
+        const run = s.writer().execute(s.a, create);
+        if (committed) assert.equal((await run).snapshot_version, snapshotDigest(s.transport.bytes));
+        else await assert.rejects(run, reason('write_review_required'));
+        assert.equal(failures, 1);
+        assert.equal(s.docs.has('timewhereMcpWriteLocks/pilot-a'), !committed);
+        assert.equal(s.transport.writes, 1);
+        assert.equal(s.transport.downloads, 2);
+    });
+});
+
+test('an exhausted request budget leaves the original lock pending without a recovery read', async t => {
+    const s = setup();
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => elapsed);
+    s.transport.onUpload = () => {
+        elapsed = 41000;
+        throw Error('lost response');
+    };
+    await assert.rejects(s.writer().execute(s.a, create), reason('write_review_required'));
+    assert.equal(s.transport.writes, 1);
+    assert.equal(s.transport.downloads, 1);
+    assert.equal(s.docs.get('timewhereMcpWriteLocks/pilot-a')?.status, 'pending');
 });
 
 test('an old snapshot can erase a verified create; replay reads the head and fails without re-creating it', async () => {
@@ -492,7 +580,11 @@ test('a refreshed version cannot replay an unverified delete or bypass a new del
         reason('snapshot_conflict'));
     assert.equal(s.transport.writes, 1);
 
-    s.transport.onUpload = () => { throw Error('response lost'); };
+    const beforeDelete = s.transport.bytes;
+    s.transport.onUpload = () => {
+        s.transport.bytes = Buffer.from(JSON.stringify({ ...JSON.parse(beforeDelete.toString()), externalChange: true }));
+        throw Error('response lost');
+    };
     await assert.rejects(writer.execute(s.a, remove), reason('write_review_required'));
     assert.equal(s.transport.writes, 2);
     const reads = s.transport.downloads;
@@ -784,7 +876,9 @@ test('unverified B upload blocks only B; A and C keep writing and replay indepen
     const writer = () => s.writer(['a', 'b', 'c']);
     const b = { ...create, input: { ...data, space_id: 'pilot-b' } };
     const c = { ...create, input: { ...data, space_id: 'pilot-c' } };
-    s.transports.get('b')!.onUpload = () => { throw Error('response lost'); };
+    const bDrive = s.transports.get('b')!;
+    const bBefore = bDrive.bytes;
+    bDrive.onUpload = () => { bDrive.bytes = bBefore; throw Error('response lost'); };
     await assert.rejects(writer().execute(s.b, b), reason('write_review_required'));
     const [receiptA, receiptC] = await Promise.all([writer().execute(s.a, create), writer().execute(s.c, c)]);
     assert.ok(receiptA.task_id !== receiptC.task_id);

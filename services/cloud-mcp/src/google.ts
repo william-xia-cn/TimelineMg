@@ -78,7 +78,8 @@ export class Google {
     }
 
     private async request(url: URL | string, init: RequestInit): Promise<{ status: number; body: Buffer }> {
-        const signal = AbortSignal.timeout(this.config.timeoutMs ?? 15000);
+        const timeout = AbortSignal.timeout(this.config.timeoutMs ?? 15000);
+        const signal = init.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
         try {
             const response = await (this.config.fetch ?? fetch)(url, { ...init, signal, redirect: 'error' });
             return { status: response.status, body: await readBody(response) };
@@ -133,11 +134,11 @@ export class Google {
         return reply.access_token as string;
     }
 
-    private async drive(path: string, query: Record<string, string>, accessToken: string): Promise<Buffer> {
+    private async drive(path: string, query: Record<string, string>, accessToken: string, signal?: AbortSignal): Promise<Buffer> {
         const url = new URL(path, DRIVE_BASE);
         url.search = new URLSearchParams(query).toString();
         const { status, body } = await this.request(url, {
-            method: 'GET',
+            method: 'GET', signal,
             headers: { Authorization: `Bearer ${accessToken}` }
         });
         if (status === 401) throw new ServiceError('reauthorization_required');
@@ -184,8 +185,8 @@ export class Google {
         throw new ServiceError('drive_listing_incomplete');
     }
 
-    downloadSyncFile(fileId: string, accessToken: string): Promise<Buffer> {
-        return this.drive(`files/${boundId(fileId)}`, { alt: 'media' }, accessToken);
+    downloadSyncFile(fileId: string, accessToken: string, signal?: AbortSignal): Promise<Buffer> {
+        return this.drive(`files/${boundId(fileId)}`, { alt: 'media' }, accessToken, signal);
     }
 
     async syncFileContent(fileId: string, accessToken: string): Promise<{ revision: string; checksum: string }> {
@@ -206,6 +207,7 @@ export class Google {
             method: 'PATCH', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
             body: new Uint8Array(bytes)
         });
+        if (status === 429 || status >= 500) throw new ServiceError('drive_unavailable');
         if (status !== 200) throw new ServiceError('drive_write_unverified');
     }
 }

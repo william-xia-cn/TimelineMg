@@ -4,10 +4,12 @@ import { WriteBusyError, writeLockTime } from './write-journal.js';
 
 export const STALE_WRITE_LOCK_MS = 5 * 60 * 1000;
 type Operation = 'create' | 'update' | 'delete';
+export type WritePhase = 'acquire' | 'prepare' | 'preflight' | 'upload' | 'read_back' | 'compare' |
+    'recovery_read' | 'complete' | 'confirm_receipt';
 type Outcome = { replayed: boolean };
 type WriteEvent = Readonly<{
     severity: 'INFO' | 'WARNING' | 'ERROR';
-    event: 'task_write_result' | 'write_lock_alert' | 'write_lock_scan';
+    event: 'task_write_result' | 'task_write_phase_failure' | 'write_lock_alert' | 'write_lock_scan';
     pilot_space?: string;
     operation?: Operation;
     outcome?: 'verified' | 'replayed' | 'failed';
@@ -17,6 +19,7 @@ type WriteEvent = Readonly<{
     lock_state?: 'preparing' | 'pending' | 'unknown';
     age_seconds?: number;
     alert_count?: number;
+    phase?: WritePhase;
 }>;
 export type WriteLogger = (event: WriteEvent) => void;
 export const jsonWriteLogger: WriteLogger = event => console.log(JSON.stringify(event));
@@ -27,12 +30,24 @@ const failureReasons = new Set([
     'replay_delete_not_confirmed', 'replay_task_missing', 'snapshot_conflict', 'source_task_readonly',
     'sync_document_binding_changed', 'sync_document_missing',
     'task_deleted', 'task_id_conflict', 'task_not_found', 'upstream_timeout', 'upstream_unavailable',
-    'write_busy', 'write_review_required'
+    'write_busy', 'write_review_required', 'drive_write_unverified'
 ]);
 
 function emit(logger: WriteLogger, event: WriteEvent) {
     // A local logging failure must not turn a verified mutation into a retryable operation.
     try { logger(event); } catch { /* Keep the write/scan result independent of the sink. */ }
+}
+
+export async function observeWritePhase<T>(spaceId: string, operation: Operation, phase: WritePhase,
+    run: () => Promise<T>, logger: WriteLogger = jsonWriteLogger): Promise<T> {
+    const started = performance.now();
+    try { return await run(); }
+    catch (error) {
+        const reason = error instanceof ServiceError && failureReasons.has(error.reason) ? error.reason : 'service_unavailable';
+        emit(logger, { severity: 'WARNING', event: 'task_write_phase_failure', operation, phase, reason,
+            pilot_space: pilotSpaceId.safeParse(spaceId).data ?? 'unknown', duration_ms: Math.round(performance.now() - started) });
+        throw error;
+    }
 }
 
 export async function observeTaskWrite<T extends Outcome>(spaceId: string, operation: Operation, run: () => Promise<T>,
