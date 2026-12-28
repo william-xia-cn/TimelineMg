@@ -50,7 +50,7 @@ export interface CredentialVault {
     decrypt(spaceId: string, ciphertext: string): Promise<string>;
 }
 
-export const scopes = ['tasks.read', 'tasks.notes.read', 'access.manage'] as const;
+export const scopes = ['tasks.read', 'access.manage'] as const;
 export const spaceIdSchemaPattern = /^[A-Za-z0-9_-]{1,100}$/;
 
 export function permissions(space: Space, caller: Caller): string[] {

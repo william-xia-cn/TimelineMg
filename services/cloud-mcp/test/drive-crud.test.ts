@@ -206,9 +206,6 @@ test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay com
 test('MCP creates and updates literal notes only in the bound writable space', async t => {
     const events: Parameters<WriteLogger>[0][] = [];
     const s = setup(event => events.push(event));
-    // The branch still recognizes the legacy notes scope; deployed builds read notes with tasks.read alone.
-    const bWithLegacyNotes = { ...s.b, scopes: [...s.b.scopes, 'tasks.notes.read'] };
-    s.spaces.get('pilot-b')!.grants.find(grant => grant.clientId === CODEX_CLIENT)!.scopes.push('tasks.notes.read');
     const transport = s.transports.get('b')!;
     const existing = { id: 'note-fixture', plan_id: 1, title: 'Synthetic', notes: 'Existing notes', description: 'Separate description',
         source: 'manual', progress: 'not_started', start_date: '2026-12-01', due_date: '2026-12-03',
@@ -218,7 +215,7 @@ test('MCP creates and updates literal notes only in the bound writable space', a
     const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
     const http = createCloudMcp({ origin: 'http://127.0.0.1', issuer: 'https://fixture.invalid', queries,
         connections: new Connections(s.store, s.google, s.vault), store: s.store, writes: s.writer(['a', 'b']),
-        verify: async token => ({ a: s.a, b: bWithLegacyNotes, summary: s.b })[token] ?? null });
+        verify: async token => ({ a: s.a, b: s.b })[token] ?? null });
     http.listen(0, '127.0.0.1');
     await once(http, 'listening');
     t.after(() => { http.closeAllConnections(); http.close(); });
@@ -230,7 +227,6 @@ test('MCP creates and updates literal notes only in the bound writable space', a
         return client;
     };
     const a = await connect('a'), b = await connect('b');
-    const summary = await connect('summary');
     const call = (name: string, args: Record<string, unknown>) => b.callTool({ name, arguments: args });
     const space_id = 'pilot-b';
     const note = '  Example\nhttps://example.invalid/exam?a=1&b=2#start\n';
@@ -252,8 +248,7 @@ test('MCP creates and updates literal notes only in the bound writable space', a
     assert.equal(added.task.schedule_time, null);
     assert.deepEqual((await a.callTool({ name: 'timewhere_task_get', arguments: { space_id, task_id: created.task_id } })).structuredContent,
         { status: 'error', reason: 'access_denied' });
-    assert.doesNotMatch(JSON.stringify((await summary.callTool({ name: 'timewhere_tasks_list',
-        arguments: { space_id } })).structuredContent), /example\.invalid|"notes"/);
+    assert.doesNotMatch(JSON.stringify((await call('timewhere_tasks_list', { space_id })).structuredContent), /example\.invalid|"notes"/);
 
     const args = { space_id, task_id: existing.id, idempotency_key: 'note-edit', expected_snapshot_version: snapshotDigest(transport.bytes),
         patch: { notes: existing.notes + '\n' + note } };

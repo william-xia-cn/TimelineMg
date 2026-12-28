@@ -58,7 +58,7 @@ function readId(value: unknown): EntityId {
     return typeof value === 'string' && value.length > 0 && value.length <= 160 ? value : null;
 }
 
-function text(value: unknown, length: number): string {
+function text(value: unknown, length?: number): string {
     return typeof value === 'string' ? value.slice(0, length) : '';
 }
 
@@ -80,7 +80,7 @@ function taskRows(doc: ReturnType<typeof decodeDocument>) {
     return rows;
 }
 
-function summarize(id: string, row: Record<string, unknown>, notes: boolean) {
+function summarize(id: string, row: Record<string, unknown>) {
     const candidate = row.progress ?? row.status;
     return {
         id,
@@ -92,15 +92,15 @@ function summarize(id: string, row: Record<string, unknown>, notes: boolean) {
         progress: progress.safeParse(candidate).data ?? 'not_started',
         priority: priorities.safeParse(row.priority).data ?? null,
         source: source.safeParse(row.source ?? row.source_type).data ?? 'manual',
-        readonly: row.readonly === true,
-        ...(notes ? { notes: text(row.notes ?? row.description, 5000) } : {})
+        readonly: row.readonly === true
     };
 }
 
-function detail(id: string, row: Record<string, unknown>, notes: boolean) {
+function detail(id: string, row: Record<string, unknown>) {
     const checklist = Array.isArray(row.checklist) ? row.checklist.slice(0, 100) : [];
     return {
-        ...summarize(id, row, notes),
+        ...summarize(id, row),
+        notes: text(row.notes ?? row.description),
         arranged_date: date.safeParse(row.arranged_date).data ?? null,
         schedule_time: z.string().regex(/^\d{2}:\d{2}$/).safeParse(row.schedule_time).data ?? null,
         duration: typeof row.duration === 'number' && Number.isFinite(row.duration) ? row.duration : null,
@@ -112,7 +112,7 @@ function detail(id: string, row: Record<string, unknown>, notes: boolean) {
         completed_at: validTimestamp(row.completed_at),
         created_at: validTimestamp(row.created_at),
         updated_at: validTimestamp(row.updated_at),
-        ...(notes ? { description: text(row.description ?? row.notes, 5000) } : {})
+        description: text(row.description ?? row.notes)
     };
 }
 
@@ -205,13 +205,13 @@ export class Queries {
 
     async list(caller: Caller, input: z.infer<typeof listInput>) {
         const { space, doc, document, metadata } = await this.snapshot(caller, input.space_id);
-        const notes = permissions(space, caller).includes('tasks.notes.read');
+        // Preserve cursors issued for the original summary-only view.
         const context = snapshotDigest(JSON.stringify([
-            caller.subject, caller.clientId, space.id, space.generation, notes, input.progress,
+            caller.subject, caller.clientId, space.id, space.generation, false, input.progress,
             input.date_from, input.date_to, input.plan_id, input.source, input.limit
         ]));
         const offset = input.cursor ? this.cursorOffset(input.cursor, context, document) : 0;
-        const matches = Array.from(taskRows(doc), ([id, row]) => summarize(id, row, notes))
+        const matches = Array.from(taskRows(doc), ([id, row]) => summarize(id, row))
             .filter(task => (!input.progress || task.progress === input.progress) &&
                 (input.plan_id === undefined || String(input.plan_id) === String(task.plan_id)) &&
                 (!input.source || task.source === input.source) &&
@@ -226,10 +226,10 @@ export class Queries {
     }
 
     async get(caller: Caller, input: z.infer<typeof detailInput>, includeSnapshotVersion = false) {
-        const { metadata, doc, space, document } = await this.snapshot(caller, input.space_id);
+        const { metadata, doc, document } = await this.snapshot(caller, input.space_id);
         const row = taskRows(doc).get(input.task_id);
         if (!row) throw new ServiceError('task_not_found');
         return { ...metadata, ...(includeSnapshotVersion ? { snapshot_version: document } : {}),
-            task: detail(input.task_id, row, permissions(space, caller).includes('tasks.notes.read')) };
+            task: detail(input.task_id, row) };
     }
 }

@@ -7,9 +7,9 @@ P1 服务通过 Streamable HTTP 提供四个工具。
 | `timewhere_spaces_list` | 空对象 | 当前操作者和客户端获准读取的自有空间及任务访问能力 |
 | `timewhere_space_status` | `space_id` | 云端文档时间、Drive 文件更新时间、读取时间、空间权限、时区及任务访问能力 |
 | `timewhere_tasks_list` | `space_id`，可选 `progress`、`date_from`、`date_to`、`plan_id`、`source`、`limit`、`cursor` | 任务摘要和 `next_cursor` |
-| `timewhere_task_get` | `space_id`、`task_id` | 任务详情 |
+| `timewhere_task_get` | `space_id`、`task_id` | 自有空间的任务详情，包含备注和描述，保留正文中的链接 |
 
-日期范围按截止日计算，边界包含当天。有日期过滤时排除无截止日的任务。翻页须保持原筛选条件及页大小。若返回 `stale_cursor`，从第一页重新查询。备注与描述需要 `tasks.notes.read`。结果以已上传到 Google Drive 的文档为准。
+日期范围按截止日计算，边界包含当天。有日期过滤时排除无截止日的任务。翻页须保持原筛选条件及页大小。若返回 `stale_cursor`，从第一页重新查询。`tasks.read` 即可读取自有空间的任务详情；列表不返回备注或描述。链接作为原文本返回，服务不打开链接。结果以已上传到 Google Drive 的文档为准。
 
 `task_access` 为 `read`（只读）或 `read_write`（可读写），由开放写工具的同一资格检查决定。`permissions` 仍列 OAuth 权限，不用于推断任务写入能力；`["tasks.read"]` 也可能对应 `read_write`。兼容旧服务时，以核验后的连接实际提供的写工具为准。可读写不保证单次写入成功，仍须通过实时安全检查。
 
@@ -63,7 +63,7 @@ npm --prefix services/cloud-mcp test
 
 ## 配置并连接空间
 
-1. 用独立的管理员身份将空间配置 JSON 通过 stdin 传给 `npm --prefix services/cloud-mcp run connection`。字段为 `id`、`alias`、IANA `timezone`、授权服务的 `ownerSubject` 和 `grants`。每个 grant 包含 `clientId` 和 `scopes`。查询需 `tasks.read`，查看备注还需 `tasks.notes.read`，管理连接需 `access.manage`。请在仓库外配置真实账号。
+1. 用独立的管理员身份将空间配置 JSON 通过 stdin 传给 `npm --prefix services/cloud-mcp run connection`。字段为 `id`、`alias`、IANA `timezone`、授权服务的 `ownerSubject` 和 `grants`。每个 grant 包含 `clientId` 和 `scopes`。读取任务需 `tasks.read`，管理连接需 `access.manage`；任务写入仍由逐空间开关控制。请在仓库外配置真实账号。
 2. 在测试服务同源的 `/google/connect` 页面输入测试空间 ID 和具有 `access.manage` 权限的 MCP 访问令牌。页面发起同源请求，将令牌从输入框移除，并前往 Google 授权。浏览器保留完成回调所需的 HttpOnly Cookie。
 3. 将 Google 回调配置为 `<origin>/google/callback`。回调使用一次性 state、浏览器 Cookie、PKCE 和空间当前授权，确认 Google 用户主体并绑定唯一同步文件。Firestore 保存 KMS 加密后的刷新令牌。在 `timewhereMcpGoogleAttempts` 集合组为 `deleteAt` 设置 TTL，清理过期未完成的请求。
 4. 每次读取复核当前空间授权。重新授权须使用相同的 Google 账号，绑定期间文件 ID 变化需人工复核。通过同样的所有者授权调用 `POST /google/disconnect`，即可清除服务端 Google 凭据并使未完成的连接请求失效。Google 项目级撤权由账号所有者在 Google 管理。

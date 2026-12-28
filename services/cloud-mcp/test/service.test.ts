@@ -22,7 +22,8 @@ const signingKey = await generateKeyPair('RS256');
 const publicKey = { ...await exportJWK(signingKey.publicKey), kid: 'test-key', alg: 'RS256', use: 'sig' };
 const record = {
     id: 'one', title: 'Task one', progress: 'in_progress', due_date: '2026-12-20', plan_id: 7,
-    notes: 'notes-permission-marker', description: 'description-permission-marker',
+    notes: 'Practice notes\n' + 'a'.repeat(5000) + '\nhttps://example.invalid/practice/one',
+    description: 'Reference [practice page](https://example.invalid/practice/reference)',
     checklist: [{ id: 'check', title: 'Review', checked: true, hidden: 'nested-private-marker' }, null],
     labels: [5, { hidden: 'nested-private-marker' }],
     source_url: 'https://example.invalid/private-feed-marker'
@@ -33,7 +34,7 @@ const fixture = {
     cloud_updated_at: '2026-12-14T08:20:00.000Z',
     entities: {
         'tasks:one': { id: 'one', table: 'tasks', record },
-        'tasks:two': { id: 'two', table: 'tasks', record: { ...record, id: 'two', title: 'Task two' } },
+        'tasks:two': { id: 'two', table: 'tasks', record: { ...record, id: 'two', title: 'Task two', notes: undefined } },
         'tasks:deleted': { id: 'deleted', table: 'tasks', record: { ...record, id: 'deleted' } },
         'settings:drive': { id: 'drive', record: { token: 'context-secret-marker' } }
     },
@@ -73,6 +74,7 @@ const vault: CredentialVault = {
 };
 
 let activeDocument: unknown;
+let activeDocumentB: unknown;
 let listing: { files: object[]; nextPageToken?: string };
 let revoke = false;
 let revokeB = false;
@@ -127,7 +129,7 @@ const google = new Google({
             await new Promise<void>((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new Error()), { once: true }));
         }
         if (inaccessibleFile) return Response.json({ message: 'private-error-marker' }, { status: 401 });
-        return Response.json(activeDocument);
+        return Response.json(accountB ? activeDocumentB : activeDocument);
     }
 });
 
@@ -168,6 +170,7 @@ after(() => {
 
 beforeEach(() => {
     activeDocument = structuredClone(fixture);
+    activeDocumentB = structuredClone(fixture);
     listing = { files: [matchingFile] };
     requests.length = 0;
     revoke = false;
@@ -180,7 +183,7 @@ beforeEach(() => {
     attempts.clear();
     const grants = [
         { clientId: 'reader', scopes: ['tasks.read'] },
-        { clientId: 'admin', scopes: ['tasks.read', 'tasks.notes.read', 'access.manage'] }
+        { clientId: 'admin', scopes: ['tasks.read', 'access.manage'] }
     ];
     const binding = { fileId: 'file-a', googleSubject: 'google-user-a', encryptedRefreshToken: 'test-vault:a:test-refresh' };
     spaces.set('a', { id: 'a', alias: 'Space A', timezone: 'Asia/Shanghai', ownerSubject: 'a-owner',
@@ -188,7 +191,7 @@ beforeEach(() => {
     spaces.set('b', { id: 'b', alias: 'Space B', timezone: 'Europe/London', ownerSubject: 'b-owner', grants, generation: 0 });
 });
 
-async function token(subject = 'a-owner', clientId = 'admin', scope = 'tasks.read tasks.notes.read access.manage', options: {
+async function token(subject = 'a-owner', clientId = 'admin', scope = 'tasks.read access.manage', options: {
     audience?: string | string[]; typ?: string; issuer?: string; expires?: string | number;
 } = {}) {
     return new SignJWT({ client_id: clientId, scope })
@@ -302,21 +305,53 @@ test('reads a valid empty sync document, then observes a later sync and handles 
     });
 });
 
-test('projects permitted fields, hides notes from restricted clients and ignores deleted tasks', async () => {
+test('tasks.read returns full owned task notes and links in detail, but not in the list', async () => {
     await withClient(async client => {
+        const spaces = resultData(await call(client, 'timewhere_spaces_list')).spaces;
+        assert.deepEqual(spaces.map(({ space_id, permissions }: { space_id: string; permissions: string[] }) => [space_id, permissions]),
+            [['a', ['tasks.read']]]);
         const response = await call(client, 'timewhere_task_get', { space_id: 'a', task_id: 'one' });
         assert.equal(resultData(response).task.notes, record.notes);
+        assert.equal(resultData(response).task.description, record.description);
         assert.equal(resultData(response).snapshot_version, undefined);
         assert.deepEqual(resultData(response).task.checklist, [{ id: 'check', title: 'Review', checked: true }]);
         assert.deepEqual(resultData(response).task.labels, [5]);
         errorIs(await call(client, 'timewhere_task_get', { space_id: 'a', task_id: 'deleted' }), 'task_not_found');
         assert.doesNotMatch(JSON.stringify(response), /nested-private-marker|private-feed-marker|context-secret-marker/);
-    });
+        const legacy = resultData(await call(client, 'timewhere_task_get', { space_id: 'a', task_id: 'two' })).task;
+        assert.equal(legacy.notes, record.description);
+        assert.equal(legacy.description, record.description);
+    }, await token('a-owner', 'reader', 'tasks.read'));
     await withClient(async client => {
-        const response = await call(client, 'timewhere_task_get', { space_id: 'a', task_id: 'one' });
-        assert.equal(resultData(response).task.id, 'one');
-        assert.doesNotMatch(JSON.stringify(response), /notes-permission-marker|description-permission-marker/);
-    }, await token('a-owner', 'reader'));
+        const { tasks } = resultData(await call(client, 'timewhere_tasks_list', { space_id: 'a' }));
+        assert.equal(tasks.length, 2);
+        for (const task of tasks) {
+            assert.equal(Object.hasOwn(task, 'notes'), false);
+            assert.equal(Object.hasOwn(task, 'description'), false);
+        }
+    });
+});
+
+test('two bound owners can read their own notes but cannot probe each other\'s Drive', async () => {
+    const googleSubject = 'google-user-b';
+    spaces.set('b', { ...spaces.get('b')!, googleSubject,
+        binding: { fileId: 'file-b', googleSubject, encryptedRefreshToken: 'test-vault:b:test-refresh-b' } });
+    const notesB = 'Practice B: https://example.invalid/practice/space-b';
+    const docB = structuredClone(fixture);
+    docB.entities['tasks:one'].record.notes = notesB;
+    activeDocumentB = docB;
+
+    for (const [own, foreign, expectedNotes] of [['a', 'b', record.notes], ['b', 'a', notesB]]) {
+        await withClient(async client => {
+            const ownTask = resultData(await call(client, 'timewhere_task_get', { space_id: own, task_id: 'one' }));
+            assert.equal(ownTask.task.notes, expectedNotes);
+            const before = requests.length;
+            const response = await call(client, 'timewhere_task_get', { space_id: foreign, task_id: 'one' });
+            errorIs(response, 'access_denied');
+            assert.equal(Object.hasOwn(resultData(response), 'task'), false);
+            assert.equal(requests.length, before);
+        }, await token(`${own}-owner`, 'reader', 'tasks.read'));
+    }
 });
 
 test('filters and paginates across 200 tasks, rejecting altered filters and changed documents', async () => {
