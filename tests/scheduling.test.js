@@ -546,6 +546,60 @@ section('TC-S-10 dailySettle — 场景M：多 Layer1 + Layer2 before/between/af
     assert("Layer2 普通定时任务分配后无未分配", r.unassigned.map(t => t.id), []);
 }
 
+section('Today projection shares task pool, effective containers, and capacity');
+{
+    const date = '2026-04-15';
+    const now = new Date(`${date}T15:00:00`);
+    const box = (id, time_start, time_end, layer) => ({ id, name: id, time_start, time_end, layer, repeat: 'daily' });
+    const task = (id, fields = {}) => ({ id, title: id, progress: 'not_started', duration: 30, ...fields });
+    const containers = [box('free', '15:00', '16:00', 2), box('skip', '15:00', '16:00', 1),
+        box('study', '18:00', '20:00', 1), box('long', '19:00', '19:15', 2)];
+    const events = [
+        { id: 'skip-event', source: 'container_skip', container_id: 'skip', date },
+        { id: 'move-event', source: 'container_override', container_id: 'study', date, title: 'Renamed', time_start: '16:00', time_end: '16:45' },
+        { id: 'meeting', source: 'manual', date, title: 'Meeting', time_start: '17:00', time_end: '17:15' }
+    ];
+    const tasks = [
+        task('timed', { schedule_time: '16:15' }),
+        task('overdue', { start_date: '2026-04-14', due_date: '2026-04-14' }),
+        task('free-2', { start_date: date, due_date: date }),
+        task('long-task', { schedule_time: '19:05' }),
+        task('extra', { priority: 'low' }),
+        task('done', { progress: 'completed' }),
+        task('future', { start_date: '2026-04-16' }),
+        task('deferred', { deferred_until: `${date}T16:00:00` })
+    ];
+    const todaySchedule = S.buildTodaySchedule({ now, tasks, containers, events });
+    const agenda = S.buildCalendarDayProjection({ date: now, tasks, containers, events, todaySchedule });
+    const settle = todaySchedule.settle;
+    assert('Today pool includes carryover and undated tasks, not done/future/deferred tasks',
+        todaySchedule.taskPool.map(t => t.id), ['timed', 'overdue', 'free-2', 'long-task', 'extra']);
+    assert('Skip is absent and moved study block keeps the original layer and ID',
+        settle.allContainers.map(c => [c.id, c.time_start, c.layer]), [['free', '15:00', 2], ['study', '16:00', 1], ['long', '19:00', 2]]);
+    assert('Calendar and Daily Settle agree on assigned tasks and order inside each block',
+        agenda.containerItems.map(item => [item.container_id, item.tasks.map(t => t.id)]),
+        Array.from(settle.result, ([id, info]) => [id, info.tasks.map(t => t.id)]));
+    assert('Moved container carries tasks once and keeps the override event edit target',
+        agenda.timedItems.filter(item => item.source === 'container_override').map(i => [i.id, i.type, i.used, i.capacity, i.tasks.map(t => t.id)]),
+        [['move-event', 'event', 30, 45, ['timed']]]);
+    assert('A normal event remains a non-container', agenda.eventItems.map(item => [item.id, item.isContainer]), [['meeting', false]]);
+    assert('Capacity drops ordinary overflow out of the calendar containers',
+        agenda.unassignedTasks.map(t => [t.id, t.calendar_assignment]), [['extra', 'unassigned']]);
+    assert('Calendar and Daily Settle agree on the unassigned IDs',
+        agenda.unassignedTasks.map(t => t.id), settle.unassigned.map(t => t.id));
+    assert('Oversized single task still remains in its container and is labelled',
+        agenda.containerItems.find(item => item.id === 'long').tasks.map(t => [t.id, t.calendar_assignment]), [['long-task', 'overflow']]);
+    assert('Carryover has no false start marker; due-today task keeps the due marker',
+        agenda.containerItems.find(item => item.id === 'free').tasks.map(t => [t.id, t.calendar_item_type]), [['overdue', null], ['free-2', 'due']]);
+    const futureStudy = S.buildTodaySchedule({ now, tasks: [task('ordinary')], containers: [containers[0], containers[2]] });
+    assert('An ongoing free block does not take priority over future study for ordinary tasks',
+        futureStudy.settle.displayTasks.map(t => t.assignment.container_id), ['study']);
+    assert('Projection does not mutate task or container records', [tasks[0].calendar_assignment, containers[2].time_start], [undefined, '18:00']);
+    const tomorrow = S.buildCalendarDayProjection({ dateStr: '2026-04-16', tasks, containers, events });
+    assert('Tomorrow preview does not include today carryover or timeline exceptions',
+        [tomorrow.dateTasks.map(t => t.id), tomorrow.containerItems.find(item => item.id === 'study').time_start], [['future'], '18:00']);
+}
+
 section('TC-S-10 dailySettle — 场景N：urgent / overdue 可溢出到 Layer2');
 {
     const l1 = { id:'l1', name:'学习', time_start:'18:00', time_end:'19:00', repeat:'daily', layer:1 };

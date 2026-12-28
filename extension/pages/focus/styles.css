@@ -1397,6 +1397,13 @@ details[open] summary .expand-icon { transform: rotate(180deg); }
 }
 .gcal-day-col:last-child { border-right: none; }
 
+.calendar-unassigned-list {
+    margin: 960px 8px 8px 4px;
+    padding: 8px 0;
+    border-top: 1px solid var(--border-stroke);
+    font-size: 11px;
+}
+
 .gcal-event {
     position: absolute;
     left: 4px;

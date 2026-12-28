@@ -239,8 +239,8 @@ async function run() {
         && calendarScript.includes("event.style.backgroundColor = color + '40'")
         && calendarScript.includes("event.style.border = `2px dashed ${darkenColor(color, 0.15)}`")
         && calendarScript.includes("event.style.border = `2px dashed ${color}`"));
-    assert('month view container items carry type source and layer', schedulingScript.includes("type: 'container'")
-        && schedulingScript.includes("source: 'container'")
+    assert('month view container items carry type source and layer', schedulingScript.includes("? 'event' : 'container'")
+        && schedulingScript.includes("? 'container_override' : 'container'")
         && schedulingScript.includes('layer: getContainerLayer(container)')
         && calendarScript.includes('eventEl.dataset.layer'));
     assert('month view override/timetable/manual events remain event style inputs', schedulingScript.includes("event.source === 'container_override'")
@@ -298,8 +298,8 @@ async function run() {
         && calendarScript.includes('TimeWhereGoogleSyncStatusUI?.refreshAll?.()')
         && !calendarScript.includes('setTransientStatus')
         && googleSyncStatusUi.includes('attachSidebarAvatar'));
-    assert('Calendar week task display no longer uses Daily Settle rolling task pool', !calendarScript.includes('buildDailyTaskPool')
-        && !calendarScript.includes('dailySettle')
+    assert('Calendar week uses the shared Daily Settle result only for today', calendarScript.includes('const todaySchedule = dateStr === today')
+        && calendarScript.includes('buildTodaySchedule({ now, tasks: allTasks, containers: allContainers, events: allDbEvents })')
         && calendarScript.includes('buildCalendarDayProjection({')
         && schedulingScript.includes('getCalendarTasksForDate(tasks, normalizedDateStr)')
         && schedulingScript.includes('assignCalendarTasksToContainers(dateTasks, dayContainers, dateObj)'));

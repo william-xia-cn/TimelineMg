@@ -516,7 +516,7 @@ const { containerAppliesToDate, _nthWeekdayOfMonth,
         escapeHTML, escapeAttribute,
         eventAppliesToDate, expandEventsForDateRange,
         getCalendarTasksForDate, assignCalendarTasksToContainers,
-        buildCalendarDayProjection } = window.TimeWhereScheduling;
+        buildTodaySchedule, buildCalendarDayProjection } = window.TimeWhereScheduling;
 
 async function renderWeekColumns(dates) {
     const container = document.getElementById('weekColumns');
@@ -532,6 +532,8 @@ async function renderWeekColumns(dates) {
 
     // 加载任务，用于展示 Task Arrange 写入的开始日期
     const allTasks = (await TimeWhereDB.getAllTasks()) || [];
+    const now = new Date();
+    const today = formatDateISO(now);
 
     dates.forEach((date, index) => {
         const col = document.createElement('div');
@@ -539,13 +541,17 @@ async function renderWeekColumns(dates) {
         col.id = `col-${index}`;
         const dateStr = formatDateISO(date);
         col.dataset.date = dateStr;
+        const todaySchedule = dateStr === today
+            ? buildTodaySchedule({ now, tasks: allTasks, containers: allContainers, events: allDbEvents })
+            : undefined;
 
         const projection = buildCalendarDayProjection({
             date,
             dateStr,
             containers: allContainers,
             events: dbEvents,
-            tasks: allTasks
+            tasks: allTasks,
+            todaySchedule
         });
         const allItems = projection.timedItems;
 
@@ -561,7 +567,15 @@ async function renderWeekColumns(dates) {
             }
         });
 
-        if (date.toDateString() === new Date().toDateString()) {
+        if (todaySchedule && projection.unassignedItem) {
+            const unassigned = document.createElement('div');
+            unassigned.className = 'calendar-unassigned-list';
+            unassigned.dataset.source = 'unassigned';
+            unassigned.innerHTML = `<h4>未安排</h4>${renderCalendarContainerTasks(projection.unassignedTasks)}`;
+            col.appendChild(unassigned);
+        }
+
+        if (dateStr === today) {
             const indicator = createTimeIndicator();
             if (indicator) col.appendChild(indicator);
         }
@@ -638,31 +652,31 @@ function createEventCard(item) {
     const endTimeStr = formatTime(timeEnd);
 
     // 容器内任务列表
-    const tasks = item.tasks || [];
-    let tasksHTML = '';
-    if (type === 'container' && tasks.length > 0) {
-        tasksHTML = `<div class="container-tasks">` +
-            tasks.map(t => {
-                const itemType = t.calendar_item_type === 'due' ? 'due' : 'start';
-                const itemLabel = itemType === 'due' ? '结束' : '开始';
-                const assignment = t.calendar_assignment || 'assigned';
-                const assignmentLabel = assignment === 'overflow' ? '超出容量' : (assignment === 'unassigned' ? '未安排' : '');
-                const assignmentHTML = assignmentLabel ? `<span class="task-item-assignment">${assignmentLabel}</span>` : '';
-                return `<div class="container-task-item ${itemType} calendar-assignment-${assignment}">
-                    <span class="task-item-title">${escapeHTML(t.title || '无标题')}</span>
-                    <span class="task-item-type task-item-${itemType}">${itemLabel}</span>
-                    ${assignmentHTML}
-                </div>`;
-            }).join('') +
-        `</div>`;
-    }
-
-    const capacityText = type === 'container' && Number.isFinite(Number(item.capacity)) && Number(item.capacity) > 0
+    const tasksHTML = item.isContainer ? renderCalendarContainerTasks(item.tasks) : '';
+    const capacityText = item.isContainer && Number.isFinite(Number(item.capacity)) && Number(item.capacity) > 0
         ? ` · ${Number(item.used || 0)}/${Number(item.capacity)}min${item.overflow_count ? ' · 超出容量' : ''}`
         : (source === 'unassigned' ? ' · 未安排' : '');
     event.innerHTML = `<h4>${title}</h4><span>${escapeHTML(startTimeStr)} - ${escapeHTML(endTimeStr)}${escapeHTML(capacityText)}</span>${tasksHTML}`;
 
     return event;
+}
+
+function renderCalendarContainerTasks(tasks) {
+    if (!tasks?.length) return '';
+    return `<div class="container-tasks">` +
+            tasks.map(t => {
+                const itemType = t.calendar_item_type === 'due' ? 'due' : (t.calendar_item_type ? 'start' : '');
+                const marker = itemType ? `<span class="task-item-type task-item-${itemType}">${itemType === 'due' ? '结束' : '开始'}</span>` : '';
+                const assignment = t.calendar_assignment || 'assigned';
+                const assignmentLabel = assignment === 'overflow' ? '超出容量' : (assignment === 'unassigned' ? '未安排' : '');
+                const assignmentHTML = assignmentLabel ? `<span class="task-item-assignment">${assignmentLabel}</span>` : '';
+                return `<div class="container-task-item ${itemType} calendar-assignment-${assignment}">
+                    <span class="task-item-title">${escapeHTML(t.title || '无标题')}</span>
+                    ${marker}
+                    ${assignmentHTML}
+                </div>`;
+            }).join('') +
+        `</div>`;
 }
 
 function createTimeIndicator() {

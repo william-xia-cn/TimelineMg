@@ -5,6 +5,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const vm = require('node:vm');
+const verify = require('node:assert/strict');
 
 const root = path.join(__dirname, '..');
 const focusHtml = fs.readFileSync(path.join(root, 'extension', 'pages', 'focus', 'focus.html'), 'utf8');
@@ -422,15 +424,15 @@ assert('Focus week and feed are not stacked inside one column', focusHtml.indexO
     && focusHtml.indexOf('column-feed') > focusHtml.indexOf('column-week')
     && (focusHtml.match(/<section class="board-column column-/g) || []).length === 4
     && !/<div class="side-panel column-feed"/.test(focusHtml));
-assert('Focus calendar render path uses exact date task display instead of Daily Settle projection', /function renderDayColumn\([^)]*allTasks/.test(focusScript)
-    && focusScript.includes('const projection = buildCalendarDayProjection({')
+assert('Focus today views share a Daily Settle result while tomorrow keeps the date preview',
+    focusScript.includes('const todaySchedule = buildTodaySchedule(inputs)')
+    && focusScript.includes('renderTaskColumn(now, todaySchedule.settle)')
+    && focusScript.includes('renderDayColumn(todayCol, today, todayStr, containers, dbEvents, tasks, todaySchedule)')
+    && focusScript.includes('renderDayColumn(tomorrowCol, tomorrow, tomorrowStr, containers, dbEvents, tasks)')
     && focusScript.includes('const allItems = projection.timedItems')
-    && schedulingScript.includes('getCalendarTasksForDate(tasks, normalizedDateStr)')
-    && schedulingScript.includes('assignCalendarTasksToContainers(dateTasks, dayContainers, dateObj)')
-    && !focusScript.includes('const dayTaskPool = buildDailyTaskPool(allTasks, dayReferenceTime)')
-    && !focusScript.includes('const settle = dailySettle(dayTaskPool, dayContainers, dayReferenceTime)'));
-assert('Focus calendar container item carries exact date tasks into render', focusScript.includes('function getDateTasksForDisplay')
-    && schedulingScript.includes("calendar_item_type: 'due'")
+    && schedulingScript.includes('calendarAssignmentsFromSettle(todaySchedule.settle, dateTasks)'));
+assert('Focus calendar carries date markers separately from today task assignment',
+    schedulingScript.includes("calendar_item_type: 'due'")
     && schedulingScript.includes("calendar_item_type: 'start'")
     && schedulingScript.includes('tasks: taskAssignments.get(container.id) || []')
     && focusScript.includes('renderContainerTasks(item.tasks)'));
@@ -468,8 +470,8 @@ assert('Focus calendar uses Calendar-like layer-aware event card rendering', foc
     && focusScript.includes("div.style.border = `2px dashed ${darkenColor(color, 0.15)}`")
     && focusScript.includes("div.style.border = `2px dashed ${color}`")
     && focusScript.includes("div.style.borderLeft = '3px solid rgba(255,255,255,0.4)'"));
-assert('Focus calendar cards carry type/source/layer metadata like Calendar', schedulingScript.includes("type: 'container'")
-    && schedulingScript.includes("source: 'container'")
+assert('Focus calendar cards carry type/source/layer metadata like Calendar', schedulingScript.includes("? 'event' : 'container'")
+    && schedulingScript.includes("? 'container_override' : 'container'")
     && schedulingScript.includes('layer: getContainerLayer(container)')
     && schedulingScript.includes("type: 'event'")
     && schedulingScript.includes("source: event.source || 'manual'")
@@ -485,7 +487,7 @@ assert('Popup header includes completion and pending summary target', popupHtml.
     && popupHtml.includes('todayCompletedCount')
     && popupHtml.includes('今日待办')
     && popupHtml.includes('todayPendingCount'));
-assert('Popup header pending count uses today Daily Settle task pool', popupScript.includes('buildDailyTaskPool(allTasks, now)')
+assert('Popup header pending count uses today Daily Settle task pool', popupScript.includes('const { taskPool, settle } = buildTodaySchedule(')
     && popupScript.includes('const todayPendingCount = taskPool.length')
     && !popupScript.includes('getPendingCount('));
 assert('Popup no-task copy uses 暂无待办任务 only', popupHtml.includes('暂无待办任务')
@@ -826,6 +828,84 @@ assert('Popup action success reloads task and header counts', popupScript.includ
 assert('Popup action failure shows toast', popupScript.includes('showToast(`操作失败：${error.message}`'));
 assert('Popup CSS no longer contains quick action or stat card styles', !/quick-actions|stats-section|stat-card|action-btn/.test(popupCss));
 
-console.log('\n' + '='.repeat(44));
-console.log(`Total: ${passed + failed} checks   PASS ${passed}   ${failed > 0 ? 'FAIL' : 'PASS'} ${failed}`);
-if (failed > 0) process.exit(1);
+async function verifyDailySettleOrderInBothViews() {
+    const date = new Date(2026, 3, 15, 8);
+    const fixedDate = class extends Date { constructor(...args) { super(...(args.length ? args : [date.getTime()])); } };
+    const task = (id, fields) => ({ id, title: id, duration: 30, progress: 'not_started', ...fields });
+    const rows = [
+        task('early', { priority: 'low', schedule_time: '09:00' }),
+        task('late', { priority: 'urgent', schedule_time: '09:20' }),
+        task('overdue', { priority: 'low', due_date: '2026-04-14' }),
+        task('running', { priority: 'urgent', progress: 'in_progress' }),
+        task('unassigned', { schedule_time: '07:30' }),
+        task('tomorrow', { start_date: '2026-04-16', schedule_time: '09:00' })
+    ];
+    const containers = [
+        { id: 'current', time_start: '07:45', time_end: '08:50', layer: 1, repeat: 'daily' },
+        { id: 'next', time_start: '08:50', time_end: '10:00', layer: 1, repeat: 'daily' }
+    ];
+    const cardIds = html => Array.from(html.matchAll(/data-task-card-id="([^"]+)"/g), match => match[1]);
+    let events = [];
+    const db = { getAllTasks: async () => rows, getContainers: async () => containers,
+        getEvents: async () => events, getTodayCompletedCount: async () => 0 };
+    const loadView = script => {
+        const output = { innerHTML: '' };
+        const agenda = { children: [], appendChild(child) { this.children.push(child); }, set innerHTML(value) { this.children = []; } };
+        const context = vm.createContext({
+            Date: fixedDate, URLSearchParams, location: { search: '' },
+            TimeWhereDB: db, requestAnimationFrame() {}, addEventListener() {},
+            document: { addEventListener() {},
+                getElementById: id => id === 'currentTaskList' ? output : (id === 'gcal-today' ? agenda : null),
+                querySelectorAll: () => [],
+                createElement: () => ({ dataset: {}, style: {} }),
+                querySelector: selector => selector === '.column-now .column-content' ? output : null }
+        });
+        context.window = context;
+        vm.runInContext(schedulingScript, context);
+        vm.runInContext(script, context);
+        return { output, agenda, context };
+    };
+    const sidebar = loadView(popupScript);
+    const dashboard = loadView(focusScript);
+
+    await sidebar.context.loadCurrentTasks();
+    await dashboard.context.loadScheduleColumns();
+    const expected = ['overdue', 'running', 'late', 'early', 'unassigned'];
+    verify.deepEqual(cardIds(dashboard.output.innerHTML), expected);
+    verify.deepEqual(cardIds(sidebar.output.innerHTML), expected);
+
+    containers[1].time_end = '09:30';
+    await sidebar.context.loadCurrentTasks();
+    await dashboard.context.loadScheduleColumns();
+    const projection = await sidebar.context.getTodayTaskProjection();
+    verify.equal(projection.displayTasks.find(item => item.id === 'early').assignment.status, 'unassigned');
+    verify.deepEqual(cardIds(sidebar.output.innerHTML), cardIds(dashboard.output.innerHTML));
+    const unassigned = dashboard.agenda.children.find(card => card.dataset.source === 'unassigned');
+    verify.match(unassigned.innerHTML, />early<\/span>/);
+
+    events = [
+        { id: 'skip', source: 'container_skip', container_id: 'current', date: '2026-04-15' },
+        { id: 'move', source: 'container_override', container_id: 'next', date: '2026-04-15',
+            title: 'Moved', time_start: '09:15', time_end: '10:00' }
+    ];
+    await sidebar.context.loadCurrentTasks();
+    await dashboard.context.loadScheduleColumns();
+    verify.deepEqual(cardIds(sidebar.output.innerHTML), cardIds(dashboard.output.innerHTML));
+    verify.deepEqual(dashboard.agenda.children.filter(card => card.dataset.id).map(card => card.dataset.id),
+        ['move']);
+    const moved = dashboard.agenda.children.find(card => card.dataset.id === 'move');
+    verify.equal(moved.dataset.type, 'event');
+    verify.match(moved.innerHTML, />late<\/span>/);
+    verify.doesNotMatch(moved.innerHTML, />early<\/span>/);
+}
+
+verifyDailySettleOrderInBothViews().then(() => {
+    assert('Sidebar and Dashboard share Daily Settle order and agree with the agenda on assignment', true);
+}).catch(error => {
+    console.error(error);
+    assert('Sidebar, Dashboard and agenda Daily Settle agreement', false);
+}).finally(() => {
+    console.log('\n' + '='.repeat(44));
+    console.log(`Total: ${passed + failed} checks   PASS ${passed}   ${failed > 0 ? 'FAIL' : 'PASS'} ${failed}`);
+    if (failed > 0) process.exitCode = 1;
+});

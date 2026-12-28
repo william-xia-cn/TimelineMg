@@ -298,7 +298,36 @@
         return assignments;
     }
 
-    function buildCalendarDayProjection({ date, dateStr, containers = [], events = [], tasks = [] } = {}) {
+    function buildTodaySchedule({ now, tasks = [], containers = [], events = [] }) {
+        const today = formatDateISO(now);
+        const skipped = new Set();
+        const overrides = new Map();
+        for (const event of events) {
+            if (event.date !== today || event.container_id == null) continue;
+            const id = String(event.container_id);
+            if (event.source === 'container_skip') skipped.add(id);
+            if (event.source === 'container_override') overrides.set(id, event);
+        }
+        const effectiveContainers = [];
+        for (const container of containers) {
+            const id = String(container.id);
+            if (container.enabled === false || skipped.has(id) || !containerAppliesOn(container, now)) continue;
+            const override = overrides.get(id);
+            effectiveContainers.push(override ? {
+                ...container,
+                name: override.title || container.name,
+                time_start: override.time_start,
+                time_end: override.time_end,
+                color: override.color || container.color,
+                layer: getContainerLayer(container),
+                override_event_id: override.id
+            } : container);
+        }
+        const taskPool = buildDailyTaskPool(tasks, now);
+        return { taskPool, settle: dailySettle(taskPool, effectiveContainers, now) };
+    }
+
+    function buildCalendarDayProjection({ date, dateStr, containers = [], events = [], tasks = [], todaySchedule } = {}) {
         const dateObj = date instanceof Date
             ? date
             : new Date((dateStr || formatDateISO(new Date())) + 'T00:00:00');
@@ -311,13 +340,15 @@
         const overriddenIds = new Set(dayEvents.filter(event => event.source === 'container_override').map(event => event.container_id));
         const skippedIds = new Set(dayEvents.filter(event => event.source === 'container_skip').map(event => event.container_id));
 
-        const dayContainers = (containers || []).filter(container => {
+        const dayContainers = todaySchedule?.settle.allContainers || (containers || []).filter(container => {
             if (skippedIds.has(container.id) || overriddenIds.has(container.id)) return false;
             return containerAppliesToDate(container, dateObj, normalizedDateStr, dayOfWeek, isWeekday, isWeekend);
         });
 
         const dateTasks = getCalendarTasksForDate(tasks, normalizedDateStr);
-        const taskAssignments = assignCalendarTasksToContainers(dateTasks, dayContainers, dateObj);
+        const taskAssignments = todaySchedule
+            ? calendarAssignmentsFromSettle(todaySchedule.settle, dateTasks)
+            : assignCalendarTasksToContainers(dateTasks, dayContainers, dateObj);
 
         const containerItems = dayContainers.map(container => {
             const info = taskAssignments.containerInfo?.get(container.id) || {
@@ -331,9 +362,10 @@
                 time_start: container.time_start,
                 time_end: container.time_end,
                 color: container.color || '#4A90D9',
-                type: 'container',
-                source: 'container',
-                id: container.id,
+                type: container.override_event_id != null ? 'event' : 'container',
+                source: container.override_event_id != null ? 'container_override' : 'container',
+                id: container.override_event_id ?? container.id,
+                container_id: container.id,
                 layer: getContainerLayer(container),
                 isContainer: true,
                 tasks: taskAssignments.get(container.id) || [],
@@ -344,8 +376,11 @@
             };
         });
 
+        const renderedOverrides = new Set(dayContainers.filter(container => container.override_event_id != null).map(container => container.override_event_id));
+        const skippedToday = new Set(Array.from(skippedIds, String));
         const eventItems = dayEvents
-            .filter(event => event.source !== 'container_skip')
+            .filter(event => event.source !== 'container_skip' && !(todaySchedule && event.source === 'container_override'
+                && (renderedOverrides.has(event.id) || skippedToday.has(String(event.container_id)))))
             .map(event => ({
                 title: event.title,
                 time_start: event.time_start,
@@ -378,7 +413,7 @@
         const timedItems = [
             ...containerItems,
             ...eventItems.filter(event => event.time_start && event.time_end),
-            ...(unassignedItem ? [unassignedItem] : [])
+            ...(unassignedItem && !todaySchedule ? [unassignedItem] : [])
         ].sort((a, b) => timeToMinutes(a.time_start) - timeToMinutes(b.time_start));
 
         return {
@@ -394,6 +429,23 @@
             unassignedItem,
             timedItems
         };
+    }
+
+    function calendarAssignmentsFromSettle(settle, dateTasks) {
+        const dateTypes = new Map(dateTasks.map(task => [task.id, task.calendar_item_type]));
+        const asCalendarTask = (task, assignment) => ({
+            ...cloneCalendarTaskWithAssignment(task, assignment, task.duration || 45),
+            calendar_item_type: dateTypes.get(task.id) || null
+        });
+        const assignments = new Map();
+        assignments.containerInfo = new Map();
+        for (const [id, { tasks, capacity, used }] of settle.result) {
+            const excess = Math.max(0, used - capacity);
+            assignments.set(id, tasks.map(task => asCalendarTask(task, excess ? 'overflow' : 'assigned')));
+            assignments.containerInfo.set(id, { capacity, used, overflow_count: excess ? tasks.length : 0, overflow_minutes: excess });
+        }
+        assignments.unassignedTasks = settle.unassigned.map(task => asCalendarTask(task, 'unassigned'));
+        return assignments;
     }
 
     /**
@@ -1033,6 +1085,7 @@
         getCalendarTasksForDate,
         assignCalendarTasksToContainers,
         buildCalendarDayProjection,
+        buildTodaySchedule,
         getContainerCapacity,
         getDefaultStartDate,
         arrangeTaskStartDates,

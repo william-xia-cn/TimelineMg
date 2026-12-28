@@ -11,9 +11,7 @@ function formatDateISO(date) {
 }
 
 const {
-    dailySettle,
-    buildDailyTaskPool,
-    containerAppliesToDate,
+    buildTodaySchedule,
     getDeferredStartDate,
     priorityLabel,
     priorityClass,
@@ -87,22 +85,14 @@ async function loadCurrentTasks() {
 
 async function getTodayTaskProjection() {
     const now = new Date();
-    const todayStr = formatDateISO(now);
-    const dayOfWeek = now.getDay();
-    const isWeekday = dayOfWeek >= 1 && dayOfWeek <= 5;
-    const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-
-    const allTasks = await TimeWhereDB.getAllTasks();
-    const taskPool = buildDailyTaskPool(allTasks, now);
-
-    const allContainers = (await TimeWhereDB.getContainers({ enabled: true })) || [];
-    const todayContainers = allContainers.filter(c =>
-        containerAppliesToDate(c, now, todayStr, dayOfWeek, isWeekday, isWeekend)
-    );
-
-    const settle = dailySettle(taskPool, todayContainers, now);
+    const [tasks, containers, events] = await Promise.all([
+        TimeWhereDB.getAllTasks(),
+        TimeWhereDB.getContainers({ enabled: true }),
+        TimeWhereDB.getEvents({ date: formatDateISO(now) })
+    ]);
+    const { taskPool, settle } = buildTodaySchedule({ now, tasks, containers, events });
     const displayTasks = settle.displayTasks || settle.currentTasks || [];
-    return { displayTasks, taskPool, todayContainers };
+    return { displayTasks, taskPool };
 }
 
 function renderCurrentTaskList(tasks) {

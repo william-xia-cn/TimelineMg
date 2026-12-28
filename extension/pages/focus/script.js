@@ -30,7 +30,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 每 60 秒更新当前时间红线
     setInterval(updateCurrentTimeLine, 60000);
     // 每 10 分钟重新执行 Daily Settle
-    setInterval(() => { loadTaskColumn(); }, 10 * 60 * 1000);
+    setInterval(() => { loadScheduleColumns(); }, 10 * 60 * 1000);
 });
 
 async function initApp() {
@@ -93,8 +93,7 @@ async function runManagementReviewCheck() {
         const result = await TimeWhereTaskArrangeAuto.runTaskArrangeAutoReview(TimeWhereDB, { source: 'dashboard_auto' });
         await refreshTaskArrangeReviewEntry();
         if (result?.ran && !result.no_changes) {
-            await loadTaskColumn();
-            await loadCalendarColumn();
+            await loadScheduleColumns();
         }
     } catch (error) {
         console.warn('[Focus] Task Arrange check skipped:', error);
@@ -108,8 +107,7 @@ async function loadDashboardData() {
     }
     try {
         await Promise.all([
-            loadTaskColumn(),
-            loadCalendarColumn(),
+            loadScheduleColumns(),
             loadWeeklyProgress(),
             loadFeedColumn(),
             refreshTaskArrangeReviewEntry()
@@ -125,10 +123,8 @@ async function loadDashboardData() {
 
 // 从 shared/js/scheduling.js 导入调度相关函数
 const { timeToMinutes, prioritySortValue, priorityLabel, priorityClass,
-        containerAppliesToDate, getContainerLayer, dailySettle,
-        buildDailyTaskPool, escapeHTML, escapeAttribute, _nthWeekdayOfMonth,
-        expandEventsForDateRange, buildCalendarDayProjection,
-        getCalendarTasksForDate, assignCalendarTasksToContainers } = window.TimeWhereScheduling;
+        escapeHTML, escapeAttribute, expandEventsForDateRange,
+        buildTodaySchedule, buildCalendarDayProjection } = window.TimeWhereScheduling;
 
 function formatDate(dateStr) {
     const today = new Date();
@@ -200,29 +196,24 @@ const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五
 // 第 1 列：当前任务
 // ============================================================
 
-async function loadTaskColumn() {
+async function loadScheduleColumns() {
+    const now = new Date();
+    const [tasks, containers, events] = await Promise.all([
+        TimeWhereDB.getAllTasks(),
+        TimeWhereDB.getContainers({ enabled: true }),
+        TimeWhereDB.getEvents()
+    ]);
+    const inputs = { now, tasks, containers, events };
+    const todaySchedule = buildTodaySchedule(inputs);
+    await renderTaskColumn(now, todaySchedule.settle);
+    renderCalendarColumn(inputs, todaySchedule);
+}
+
+async function renderTaskColumn(now, settle) {
     const section = document.querySelector('.column-now .column-content');
     if (!section) return;
 
-    const now = new Date();
     const todayStr = formatDateISO(now);
-
-    // 构建当日任务池：start_date <= today 或 null，且未完成，且未延后到未来
-    const allTasks = await TimeWhereDB.getAllTasks();
-    const taskPool = buildDailyTaskPool(allTasks, now);
-
-    // 获取今日容器
-    const allContainers = (await TimeWhereDB.getContainers({ enabled: true })) || [];
-    const dateObj = new Date(todayStr + 'T00:00:00');
-    const dow = dateObj.getDay();
-    const isWeekday = dow >= 1 && dow <= 5;
-    const isWeekend = dow === 0 || dow === 6;
-    const todayContainers = allContainers.filter(c =>
-        containerAppliesToDate(c, dateObj, todayStr, dow, isWeekday, isWeekend)
-    );
-
-    // 执行 Daily Settle
-    const settle = dailySettle(taskPool, todayContainers, now);
     const journalEntryHTML = await renderTodayJournalEntry(todayStr, now);
     const quickAddHTML = renderCurrentTaskQuickAdd(todayStr);
     const topActionsHTML = renderDashboardTopActions(quickAddHTML, journalEntryHTML);
@@ -811,8 +802,7 @@ function renderPartialCompleteRatioBody(taskId, partialGroup) {
 // 第 2-3 列：日历视图（今日 & 明日）
 // ============================================================
 
-async function loadCalendarColumn() {
-    const today = new Date();
+function renderCalendarColumn({ now: today, tasks, containers, events }, todaySchedule) {
     const tomorrow = new Date(today);
     tomorrow.setDate(today.getDate() + 1);
     const todayStr = formatDateISO(today);
@@ -836,36 +826,26 @@ async function loadCalendarColumn() {
     }
 
     // 加载数据
-    const allContainers = (await TimeWhereDB.getContainers({ enabled: true })) || [];
-    const allDbEvents = (await TimeWhereDB.getEvents()) || [];
-    const dbEvents = expandEventsForDateRange(allDbEvents, todayStr, tomorrowStr);
-    const allTasks = (await TimeWhereDB.getAllTasks()) || [];
+    const dbEvents = expandEventsForDateRange(events, todayStr, tomorrowStr);
 
     // 渲染两天
     const todayCol = document.getElementById('gcal-today');
     const tomorrowCol = document.getElementById('gcal-tomorrow');
 
-    if (todayCol) renderDayColumn(todayCol, today, todayStr, allContainers, dbEvents, allTasks, true);
-    if (tomorrowCol) renderDayColumn(tomorrowCol, tomorrow, tomorrowStr, allContainers, dbEvents, allTasks, false);
+    if (todayCol) renderDayColumn(todayCol, today, todayStr, containers, dbEvents, tasks, todaySchedule);
+    if (tomorrowCol) renderDayColumn(tomorrowCol, tomorrow, tomorrowStr, containers, dbEvents, tasks);
 
     // 自动滚动到当前时间附近
     const gcalBody = document.querySelector('.gcal-body');
-    if (gcalBody) {
+    if (gcalBody && gcalBody.dataset.scrollDate !== todayStr) {
+        gcalBody.dataset.scrollDate = todayStr;
         const currentMinutes = today.getHours() * 60 + today.getMinutes();
         const scrollTarget = Math.max(0, (currentMinutes * PX_PER_HOUR / 60) - 100);
         gcalBody.scrollTop = scrollTarget;
     }
 }
 
-function getDateTasksForDisplay(tasks, dateStr) {
-    return getCalendarTasksForDate(tasks, dateStr);
-}
-
-function assignDateTasksToContainers(tasks, containers) {
-    return assignCalendarTasksToContainers(tasks, containers);
-}
-
-function renderDayColumn(col, dateObj, dateStr, allContainers, allDbEvents, allTasks, isToday) {
+function renderDayColumn(col, dateObj, dateStr, allContainers, allDbEvents, allTasks, todaySchedule) {
     col.innerHTML = '';
 
     const projection = buildCalendarDayProjection({
@@ -873,7 +853,8 @@ function renderDayColumn(col, dateObj, dateStr, allContainers, allDbEvents, allT
         dateStr,
         containers: allContainers,
         events: allDbEvents,
-        tasks: allTasks
+        tasks: allTasks,
+        todaySchedule
     });
     const allItems = projection.timedItems;
 
@@ -891,10 +872,17 @@ function renderDayColumn(col, dateObj, dateStr, allContainers, allDbEvents, allT
         col.appendChild(div);
     });
 
+    if (todaySchedule && projection.unassignedItem) {
+        const unassigned = document.createElement('div');
+        unassigned.className = 'calendar-unassigned-list';
+        unassigned.dataset.source = 'unassigned';
+        unassigned.innerHTML = `<h4>未安排</h4>${renderContainerTasks(projection.unassignedTasks)}`;
+        col.appendChild(unassigned);
+    }
+
     // 当前时间红线（仅今日）
-    if (isToday) {
-        const now = new Date();
-        const nowMin = now.getHours() * 60 + now.getMinutes();
+    if (todaySchedule) {
+        const nowMin = dateObj.getHours() * 60 + dateObj.getMinutes();
         const timeLine = document.createElement('div');
         timeLine.className = 'gcal-current-time';
         timeLine.id = 'gcal-time-indicator';
@@ -903,7 +891,7 @@ function renderDayColumn(col, dateObj, dateStr, allContainers, allDbEvents, allT
     }
 
     // 如果没有任何事件，显示提示
-    if (allItems.length === 0) {
+    if (allItems.length === 0 && !projection.unassignedItem) {
         const empty = document.createElement('div');
         empty.className = 'empty-state';
         empty.style.cssText = 'position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);';
@@ -1069,14 +1057,14 @@ async function renderWeeklyJournalSummary(weekStartDate) {
 function renderContainerTasks(tasks) {
     if (!tasks || tasks.length === 0) return '';
     return `<div class="container-tasks">` + tasks.map(task => {
-        const type = task.calendar_item_type === 'due' ? 'due' : 'start';
-        const label = type === 'due' ? '结束' : '开始';
+        const type = task.calendar_item_type === 'due' ? 'due' : (task.calendar_item_type ? 'start' : '');
+        const marker = type ? `<span class="task-item-type task-item-${type}">${type === 'due' ? '结束' : '开始'}</span>` : '';
         const assignment = task.calendar_assignment || 'assigned';
         const assignmentLabel = assignment === 'overflow' ? '超出容量' : (assignment === 'unassigned' ? '未安排' : '');
         const assignmentHTML = assignmentLabel ? `<span class="task-item-assignment">${assignmentLabel}</span>` : '';
         return `<div class="container-task-item ${type} calendar-assignment-${assignment}">
             <span class="task-item-title">${escapeHTML(task.title || '无标题')}</span>
-            <span class="task-item-type task-item-${type}">${label}</span>
+            ${marker}
             ${assignmentHTML}
         </div>`;
     }).join('') + `</div>`;
@@ -2313,7 +2301,7 @@ async function saveDailyJournalFromModal(submit) {
         showToast('今日总结草稿已保存', 'success');
     }
     closeDailyJournalModal();
-    await loadTaskColumn();
+    await loadScheduleColumns();
 }
 
 // ============================================================

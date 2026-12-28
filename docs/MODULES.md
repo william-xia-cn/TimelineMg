@@ -129,8 +129,9 @@ Google Calendar 风格的双日时间轴视图。
 - 时间轴 00:00–23:00，每小时 40px
 - 渲染内容：时间容器（半透明）+ 日历事件（实色）+ 当前时间红线
 - 时间容器内必须显示由 Daily Settle 分配到该容器的任务列表，行为应与 Calendar 模块周视图一致。不能只显示容器名称和时间。
-- Focus Dashboard 的日程列应复用 Calendar 的任务填充规则：按日期构建 task pool，执行 `dailySettle(taskPool, dayContainers, dayReferenceTime)`，并把 `settle.result.get(container.id).tasks` 渲染到对应时间容器内。
-- 支持 container override/skip 机制
+- 今天的「当前任务」和「日程」共用 `buildTodaySchedule()`：以同一参考时间构建待办池，应用当天跳过和临时改时，再执行一次 Daily Settle。Sidebar 和 Calendar 周视图的当天列也用同一入口。
+- 「当前任务」保留当前、后续、未分配的列表顺序；「日程」仍按时间轴布置容器，直接使用同一分配的容器内顺序和容量。日期标签只是标记，不决定应该进入哪个容器。其他日期保留原日期预览，不滚入今天的待办。
+- 学习时间仍优先分配，自由时间接溢出；不会因自由时间正在进行而提前挪入普通任务。保留空容器接收单条超长任务的规则。
 - 自动滚动到当前时间附近
 
 ### 1.5 第4列 — 本周进度
