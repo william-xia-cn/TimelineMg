@@ -488,7 +488,7 @@ assert('Popup header includes completion and pending summary target', popupHtml.
     && popupHtml.includes('今日待办')
     && popupHtml.includes('todayPendingCount'));
 assert('Popup header pending count uses today Daily Settle task pool', popupScript.includes('const { taskPool, settle } = buildTodaySchedule(')
-    && popupScript.includes('const todayPendingCount = taskPool.length')
+    && popupScript.includes('pendingEl.textContent = String(taskPool.length)')
     && !popupScript.includes('getPendingCount('));
 assert('Popup no-task copy uses 暂无待办任务 only', popupHtml.includes('暂无待办任务')
     && popupScript.includes('暂无待办任务')
@@ -828,6 +828,82 @@ assert('Popup action success reloads task and header counts', popupScript.includ
 assert('Popup action failure shows toast', popupScript.includes('showToast(`操作失败：${error.message}`'));
 assert('Popup CSS no longer contains quick action or stat card styles', !/quick-actions|stats-section|stat-card|action-btn/.test(popupCss));
 
+async function verifySidepanelRefresh() {
+    const elements = new Map();
+    for (const id of ['currentTaskList', 'todayCompletedCount', 'todayPendingCount', 'btnRefreshTasks']) {
+        elements.set(id, { events: new Map(), innerHTML: '', textContent: '',
+            addEventListener(name, handler) { this.events.set(name, handler); } });
+    }
+    const tasks = id => [{ id, title: id, duration: 30, progress: 'not_started', schedule_time: '09:00' }];
+    let rows = tasks('initial');
+    let completed = 0;
+    let syncRuns = 0;
+    let taskReads = 0;
+    let holdRead;
+    let channel;
+    const context = vm.createContext({
+        console,
+        requestAnimationFrame: () => {},
+        document: { addEventListener() {}, getElementById: id => elements.get(id),
+            body: { classList: { contains: () => true } } },
+        TimeWherePlatform: { name: 'chrome-extension' },
+        TimeWhereGoogleSync: { TASKS_APPLIED_CHANNEL: 'test-sync',
+            async runPageAutoSync() { syncRuns++; return { status: 'up_to_date' }; } },
+        TimeWhereDB: {
+            async initDefaultSettings() {},
+            async getAllTasks() {
+                taskReads++;
+                const snapshot = rows;
+                await holdRead;
+                return snapshot;
+            },
+            async getContainers() { return []; },
+            async getEvents() { return []; },
+            async getTodayCompletedCount() { return completed; }
+        },
+        BroadcastChannel: class {
+            constructor(name) { verify.equal(name, 'test-sync'); channel = this; }
+            addEventListener(name, handler) { this[name] = handler; }
+            close() {}
+        }
+    });
+    context.window = context;
+    context.addEventListener = () => {};
+    vm.runInContext(schedulingScript, context);
+    vm.runInContext(popupScript, context);
+    await context.initApp();
+    context.setupEventListeners();
+    const list = elements.get('currentTaskList');
+    verify.match(list.innerHTML, /initial/);
+    verify.match(context.renderCurrentTaskCard(tasks('collapsed')[0], 1), /<summary[\s\S]*<time class="popup-task-time" datetime="09:00">09:00<\/time>[\s\S]*<\/summary>/);
+    verify.doesNotMatch(context.renderCurrentTaskCard({ ...tasks('invalid')[0], schedule_time: '29:99' }, 1), /popup-task-time/);
+
+    let release;
+    holdRead = new Promise(resolve => { release = resolve; });
+    rows = tasks('first-sync');
+    channel.message({ data: 'tasks_applied' });
+    rows = [...tasks('latest-sync'), ...tasks('second-task')];
+    completed = 2;
+    channel.message({ data: 'tasks_applied' });
+    release();
+    await vm.runInContext('popupTaskRefresh', context);
+    verify.match(list.innerHTML, /latest-sync/);
+    verify.doesNotMatch(list.innerHTML, /first-sync|initial/);
+    verify.equal(elements.get('todayPendingCount').textContent, '2');
+    verify.equal(elements.get('todayCompletedCount').textContent, '2');
+    verify.equal(taskReads, 3);
+    channel.message({ data: 'up_to_date' });
+    verify.equal(taskReads, 3);
+
+    rows = [];
+    verify.match(sidepanelHtml, /id="btnRefreshTasks" aria-label="刷新任务列表"/);
+    await elements.get('btnRefreshTasks').events.get('click')();
+    verify.match(list.innerHTML, /暂无待办任务/);
+    verify.equal(elements.get('todayPendingCount').textContent, '0');
+    verify.equal(syncRuns, 1);
+    verify.equal(elements.get('btnRefreshTasks').disabled, false);
+}
+
 async function verifyDailySettleOrderInBothViews() {
     const date = new Date(2026, 3, 15, 8);
     const fixedDate = class extends Date { constructor(...args) { super(...(args.length ? args : [date.getTime()])); } };
@@ -868,14 +944,14 @@ async function verifyDailySettleOrderInBothViews() {
     const sidebar = loadView(popupScript);
     const dashboard = loadView(focusScript);
 
-    await sidebar.context.loadCurrentTasks();
+    await sidebar.context.loadPopupTasksAndCounts();
     await dashboard.context.loadScheduleColumns();
     const expected = ['overdue', 'running', 'late', 'early', 'unassigned'];
     verify.deepEqual(cardIds(dashboard.output.innerHTML), expected);
     verify.deepEqual(cardIds(sidebar.output.innerHTML), expected);
 
     containers[1].time_end = '09:30';
-    await sidebar.context.loadCurrentTasks();
+    await sidebar.context.loadPopupTasksAndCounts();
     await dashboard.context.loadScheduleColumns();
     const projection = await sidebar.context.getTodayTaskProjection();
     verify.equal(projection.displayTasks.find(item => item.id === 'early').assignment.status, 'unassigned');
@@ -888,7 +964,7 @@ async function verifyDailySettleOrderInBothViews() {
         { id: 'move', source: 'container_override', container_id: 'next', date: '2026-04-15',
             title: 'Moved', time_start: '09:15', time_end: '10:00' }
     ];
-    await sidebar.context.loadCurrentTasks();
+    await sidebar.context.loadPopupTasksAndCounts();
     await dashboard.context.loadScheduleColumns();
     verify.deepEqual(cardIds(sidebar.output.innerHTML), cardIds(dashboard.output.innerHTML));
     verify.deepEqual(dashboard.agenda.children.filter(card => card.dataset.id).map(card => card.dataset.id),
@@ -899,7 +975,8 @@ async function verifyDailySettleOrderInBothViews() {
     verify.doesNotMatch(moved.innerHTML, />early<\/span>/);
 }
 
-verifyDailySettleOrderInBothViews().then(() => {
+verifySidepanelRefresh().then(verifyDailySettleOrderInBothViews).then(() => {
+    assert('Sidebar refreshes after sync and on demand, and shows schedule time when collapsed', true);
     assert('Sidebar and Dashboard share Daily Settle order and agree with the agenda on assignment', true);
 }).catch(error => {
     console.error(error);

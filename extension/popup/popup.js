@@ -26,6 +26,8 @@ const SIDEPANEL_OTHER_SCHOOL_BUCKET_TEMPLATE = ['事项', '活动', '申请', '�
 const PARTIAL_COMPLETION_RATIOS = [10, 20, 30, 50, 70, 80, 90];
 let popupPartialCompleteReopenTaskId = null;
 let popupCurrentTaskExpandedTaskId = null;
+let popupTaskRefresh = null;
+let popupTaskRefreshPending = false;
 
 document.addEventListener('DOMContentLoaded', async () => {
     try {
@@ -47,14 +49,41 @@ async function initApp() {
         console.warn('Settings init skipped:', e);
     }
 
+    const isSidepanel = document.body.classList.contains('sidepanel-body');
+    const receivesSyncNotifications = isSidepanel && listenForPopupSyncedTasks();
     await reloadPopup();
     globalThis.TimeWhereGoogleSyncStatusUI?.init?.();
-    runGoogleSyncCheck();
+    runGoogleSyncCheck(isSidepanel && !receivesSyncNotifications);
 }
 
-function runGoogleSyncCheck() {
+function listenForPopupSyncedTasks() {
+    const channelName = globalThis.TimeWhereGoogleSync?.TASKS_APPLIED_CHANNEL;
+    if (globalThis.TimeWherePlatform?.name !== 'chrome-extension' || !channelName || typeof BroadcastChannel !== 'function') return false;
+
+    try {
+        const channel = new BroadcastChannel(channelName);
+        channel.addEventListener('message', event => {
+            if (event.data !== 'tasks_applied') return;
+            refreshPopupTasks().catch(error => console.warn('[Popup] Refresh after Google sync failed:', error));
+        });
+        window.addEventListener('pagehide', event => {
+            if (!event.persisted) channel.close();
+        });
+        return true;
+    } catch (error) {
+        console.warn('[Popup] Sync notifications unavailable:', error);
+        return false;
+    }
+}
+
+function runGoogleSyncCheck(refreshAfterSync) {
     if (typeof TimeWhereGoogleSync === 'undefined' || typeof TimeWhereDB === 'undefined') return;
-    TimeWhereGoogleSync.runPageAutoSync(TimeWhereDB).catch(error => {
+    TimeWhereGoogleSync.runPageAutoSync(TimeWhereDB).then(result => {
+        if (refreshAfterSync && result?.status === 'synced'
+            && result.mergePlan?.apply_local?.some(change => change.table === 'tasks')) {
+            return refreshPopupTasks();
+        }
+    }).catch(error => {
         console.warn('Google auto sync check failed:', error);
     }).finally(() => {
         globalThis.TimeWhereGoogleSyncStatusUI?.refreshAll?.();
@@ -63,24 +92,47 @@ function runGoogleSyncCheck() {
 
 async function reloadPopup() {
     await Promise.all([
-        loadCurrentTasks(),
-        loadHeaderCounts(),
+        refreshPopupTasks(),
         ensureSidepanelDailyJournalSnapshot()
     ]);
 }
 
-async function loadCurrentTasks() {
+function refreshPopupTasks() {
+    popupTaskRefreshPending = true;
+    if (!popupTaskRefresh) {
+        popupTaskRefresh = (async () => {
+            try {
+                while (popupTaskRefreshPending) {
+                    popupTaskRefreshPending = false;
+                    await loadPopupTasksAndCounts();
+                }
+            } finally {
+                popupTaskRefresh = null;
+            }
+        })();
+    }
+    return popupTaskRefresh;
+}
+
+async function loadPopupTasksAndCounts() {
     if (typeof TimeWhereDB === 'undefined' || typeof TimeWhereScheduling === 'undefined') {
         renderNoTask();
         return;
     }
 
-    const { displayTasks } = await getTodayTaskProjection();
+    const [{ displayTasks, taskPool }, completedToday] = await Promise.all([
+        getTodayTaskProjection(),
+        TimeWhereDB.getTodayCompletedCount()
+    ]);
     if (displayTasks.length > 0) {
         renderCurrentTaskList(displayTasks);
     } else {
         renderNoTask();
     }
+    const completedEl = document.getElementById('todayCompletedCount');
+    const pendingEl = document.getElementById('todayPendingCount');
+    if (completedEl) completedEl.textContent = String(completedToday);
+    if (pendingEl) pendingEl.textContent = String(taskPool.length);
 }
 
 async function getTodayTaskProjection() {
@@ -119,6 +171,9 @@ function renderCurrentTaskCard(task, index, expandedIndex = 0) {
     const isOverdue = dueStr && dueStr < todayStr;
     const isDueToday = dueStr === todayStr;
     const isTimed = !!task.schedule_time;
+    const showTimeInSummary = document.body?.classList.contains('sidepanel-body');
+    const scheduleTime = showTimeInSummary && typeof task.schedule_time === 'string'
+        && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.schedule_time) ? task.schedule_time : null;
     const pLabel = priorityLabel(task.priority);
     const pCls = priorityClass(task.priority);
     const taskId = escapeAttribute(task.id);
@@ -162,7 +217,7 @@ function renderCurrentTaskCard(task, index, expandedIndex = 0) {
     const tags = [
         isOverdue ? `<span class="task-tag danger">逾期</span>` : '',
         isDueToday ? `<span class="task-tag today">今天</span>` : '',
-        isTimed ? `<span class="task-tag timed">${escapeHTML(task.schedule_time)}</span>` : '',
+        isTimed && !showTimeInSummary ? `<span class="task-tag timed">${escapeHTML(task.schedule_time)}</span>` : '',
         assignment.status === 'unassigned'
             ? '<span class="task-tag unassigned">当前未分配</span>'
             : `<span class="task-tag assigned">${escapeHTML(`${assignment.label || '后续'} ${assignment.container_name || ''}`.trim())}</span>`
@@ -174,6 +229,7 @@ function renderCurrentTaskCard(task, index, expandedIndex = 0) {
                 <div class="task-title-row" data-task-id="${taskId}">
                     <span class="status-dot ${isInProgress ? 'pulsing' : 'pending'}"></span>
                     <span class="task-title">${escapeHTML(task.title || '无标题任务')}</span>
+                    ${scheduleTime ? `<time class="popup-task-time" datetime="${scheduleTime}">${scheduleTime}</time>` : ''}
                     <span class="popup-task-status-label ${statusLabel.className}">${statusLabel.text}</span>
                 </div>
                 <span class="material-symbols-outlined expand-icon">expand_more</span>
@@ -265,19 +321,6 @@ function formatDate(dateStr) {
     return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-async function loadHeaderCounts() {
-    if (typeof TimeWhereDB === 'undefined' || typeof TimeWhereScheduling === 'undefined') return;
-
-    const completedToday = await TimeWhereDB.getTodayCompletedCount();
-    const { taskPool } = await getTodayTaskProjection();
-    const todayPendingCount = taskPool.length;
-
-    const completedEl = document.getElementById('todayCompletedCount');
-    const pendingEl = document.getElementById('todayPendingCount');
-    if (completedEl) completedEl.textContent = String(completedToday);
-    if (pendingEl) pendingEl.textContent = String(todayPendingCount);
-}
-
 function setupEventListeners() {
     const taskList = document.getElementById('currentTaskList');
     if (taskList) {
@@ -285,6 +328,19 @@ function setupEventListeners() {
     }
     document.addEventListener('click', handleTaskActionClick);
     document.addEventListener('change', handlePopupDelegatedChange);
+
+    const refreshButton = document.getElementById('btnRefreshTasks');
+    refreshButton?.addEventListener('click', async () => {
+        refreshButton.disabled = true;
+        try {
+            await refreshPopupTasks();
+        } catch (error) {
+            console.warn('[Popup] Task refresh failed:', error);
+            showToast('刷新任务失败', 'error');
+        } finally {
+            refreshButton.disabled = false;
+        }
+    });
 
     const btnSettings = document.getElementById('btnSettings');
     if (btnSettings) {
