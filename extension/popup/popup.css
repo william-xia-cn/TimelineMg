@@ -149,6 +149,24 @@ body.sidepanel-body {
     color: var(--color-sidebar);
 }
 
+.task-refresh-button {
+    display: grid;
+    place-items: center;
+    flex: 0 0 28px;
+    height: 28px;
+    margin-left: auto;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-sub);
+    cursor: pointer;
+}
+
+.task-refresh-button .material-symbols-outlined { font-size: 18px; }
+.task-refresh-button:hover:not(:disabled) { background: var(--bg-card); color: var(--text-main); }
+.task-refresh-button:disabled { opacity: 0.55; cursor: wait; }
+.task-refresh-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .task-list {
     flex: 1;
     min-height: 0;
@@ -461,6 +479,13 @@ body.sidepanel-body {
 .task-tag.danger { background: #fee2e2; color: var(--red); }
 .task-tag.today { background: #dbeafe; color: var(--blue); }
 .task-tag.timed { background: #eaf5ff; color: var(--accent); }
+.popup-task-time {
+    flex-shrink: 0;
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-sidebar);
+}
 .task-tag.assigned { background: #eaf5ff; color: var(--accent); }
 .task-tag.unassigned { background: #e2e8f0; color: #64748b; }
 
