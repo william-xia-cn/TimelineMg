@@ -1114,6 +1114,27 @@ body.sidepanel-body {
     margin-top: 8px;
 }
 
+.current-task-note-links {
+    margin-bottom: 8px;
+}
+
+.current-task-note-links .external-link-item {
+    color: #1d4ed8;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+}
+
+.current-task-note-links .external-link-url {
+    text-decoration: underline;
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+.current-task-note-links .external-link-item:focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+}
+
 .external-link-list {
     display: flex;
     flex-direction: column;

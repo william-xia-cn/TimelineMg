@@ -125,6 +125,8 @@ function renderCurrentTaskCard(task, index, expandedIndex = 0) {
     const isExpanded = index === expandedIndex;
     const statusLabel = getPopupTaskStatusLabel(task.progress);
     const checklistHtml = renderPopupTaskChecklist(task);
+    const taskNotes = task.notes || task.description || '';
+    const notesLinksHtml = renderTaskNotesExternalLinks(taskNotes);
     const assignment = task.assignment || { status: 'unassigned', label: '当前未分配' };
     const partialCompleteBtn = `<button class="btn-micro" data-action="toggle-partial-complete-menu" data-task-id="${taskId}" aria-expanded="false">部分完成</button>`;
     const checklist = Array.isArray(task.checklist) ? task.checklist : [];
@@ -179,8 +181,9 @@ function renderCurrentTaskCard(task, index, expandedIndex = 0) {
                 <span class="material-symbols-outlined expand-icon">expand_more</span>
             </summary>
             <div class="current-task-info">
+                ${notesLinksHtml ? `<div class="current-task-note-links" aria-label="备注中的网页链接">${notesLinksHtml}</div>` : ''}
                 <div class="task-detail-open-zone" data-action="open-current-task-detail" data-task-id="${taskId}" title="打开任务详情">
-                    ${task.notes ? `<div class="task-notes">${escapeHTML(task.notes)}</div>` : ''}
+                    ${taskNotes ? `<div class="task-notes">${escapeHTML(taskNotes)}</div>` : ''}
                     ${checklistHtml}
                     <div class="task-meta">
                         <span class="priority-badge ${pCls}">${escapeHTML(pLabel)}</span>
