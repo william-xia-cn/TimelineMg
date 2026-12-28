@@ -2,9 +2,11 @@
 
 ## Active Target
 
-- Baseline Stabilized; package / extension version is moving to `0.3.2` for desktop artifact preparation. The historical `0.2.3` CWS Private testing OAuth correction remains submitted to CWS review after Google sync failed with a bad OAuth client ID.
-- D-031/D-032 Windows desktop portable implementation is active for local testing and now uses a bundled Desktop OAuth client ID plus artifact-bundled Desktop client metadata secret generated from ignored packaging input. Current desktop artifact target is `0.3.2` Windows portable exe plus macOS Universal zip using existing unsigned package targets.
-- Internal MVP acceptance, Phase 1 corrective work, Phase 2A safety hardening, documentation baseline cleanup, TimeWhere `0.2.0` CWS Private testing material preparation, the accepted `0.2.1` Purple Potassium Private testing publication, `0.2.2` Side Panel CWS submission, `0.2.3` OAuth correction CWS submission, and D-031 Windows desktop portable implementation are complete. Product Owner approved the `v0.3.0` desktop artifact candidate tag and moving that tag for the macOS Universal artifact correction only. Public listing expansion / CWS bridge submission / desktop signing or installer / deploy remain unapproved.
+- [x] 将现网的备注详情读取与 `schedule_time` 写入分别归档为 `aefc38d`、`8112360`，对齐 MCP 28 个构建输入。
+- [ ] 由产品负责人确认快进 `master`；用干净工作树执行并回读远端。原有工作区的未归档改动不混入归一。
+- [ ] Extension 会话从归一主线接手 `extension/` 和调度。第一批 Daily Settle 已入库（`19f225e`）；错过定时任务后的重分配尚未实施，先对齐规则；不恢复已撤回的「当前自由时间提前做普通任务」。MCP 会话维护 `services/cloud-mcp/`，字段契约变更由两边共同核对。
+- [ ] Extension 待单独审查：Sidebar 同步刷新、手动刷新和折叠时段显示；另有 Sidebar 备注链接、任务板逾期排序两组本地改动。不覆盖、不当作已发布、不混进 Daily Settle 或本次主线归一。自动同步延迟继续等待正常使用时观察。
+- [x] 核对发布版本：Google 官方更新服务对 Windows 和 macOS 返回 `0.4.0`。与 `687b90d` 商店包、`19f225e` 的本机验收分别登记；未检查商店后台或日用控件实际版本。
 
 ## Active Collaboration Model
 

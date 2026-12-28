@@ -89,11 +89,12 @@ assert('D-042 records Chrome work reminder session adoption',
     && decisions.includes('chrome.storage.local')
     && decisions.includes('without a task deep link')
     && decisions.includes('1-minute cooldown'));
-assert('Project status records Windows desktop portable implementation boundary',
-    projectMaster.includes('Windows desktop portable implementation')
-    && projectMaster.includes('D-031 approves a standalone Windows Electron portable app')
-    && projectMaster.includes('D-032 replaces only its Desktop OAuth secret handling')
-    && taskBoard.includes('D-031/D-032 Windows desktop portable implementation is active'));
+assert('Project status preserves the Windows portable boundary while Desktop work is frozen',
+    projectMaster.includes('Standalone Windows desktop app per D-031/D-032')
+    && projectMaster.includes('Windows portable package target')
+    && projectMaster.includes('artifact-bundled Desktop client metadata secret')
+    && projectMaster.includes('Desktop 本地 MCP 和 Mac 打包线冻结')
+    && taskBoard.includes('MCP 会话维护 `services/cloud-mcp/`'));
 assert('Dual-platform spec covers desktop OAuth, notifications, portable exe, and bridge as optional',
     spec.includes('standalone Windows Electron app')
     && spec.includes('configured Google Desktop OAuth client ID')

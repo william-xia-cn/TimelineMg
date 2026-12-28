@@ -2,11 +2,12 @@
 
 ## Project Status
 
-- **Project**: TimeWhere
-- **Version**: package / extension release version `0.3.2`; design-doc version `v2.3`
-- **Stage**: Baseline Stabilized; CWS Private testing `0.2.3` OAuth correction submitted for review; Windows desktop portable implementation completed for local testing; Windows / macOS desktop artifact preparation active for `0.3.2`
-- **Active release/deployment target**: TimeWhere `0.2.3` CWS Private testing OAuth correction after the `0.2.2` Side Panel update exposed a CWS OAuth client mismatch.
-- **Current constraint**: Google data sync v1 is approved as optional local-first cross-device sync. D-021 approves local task reminder notifications with Chrome `notifications` / `alarms`. D-025 approved the `0.2.1` Purple Potassium permission fix; D-026 records current source using Chrome Side Panel as the primary toolbar surface. D-027 approved the `0.2.2` Side Panel CWS update. D-029 approves the `0.2.3` CWS OAuth correction upload / Submit for Review and automatic publish after review. D-031 approves a standalone Windows Electron portable app with optional Chrome extension bridge, and D-032 replaces only its Desktop OAuth secret handling with PKCE plus bundled Desktop client metadata secret for the current internal desktop stage. Product Owner approved the `v0.3.0` desktop artifact candidate tag and moving that tag for the macOS Universal artifact correction only. Public listing expansion, deploy, CWS bridge submission, desktop signing/installer/auto-update, Google Calendar/Tasks integration, and background alarm automation for Arrange / ManageBac remain unapproved.
+- **项目**：TimeWhere。
+- **当前阶段**：现有 Chrome 控件和云端 MCP 的版本与分支归一，按 [D-053](DECISIONS.md) 执行；本轮不发布。下文的 `0.2.x` 商店记录和 `0.3.x` Desktop 打包记录是历史证据，不代表当前发布目标。
+- **源码基线**：`codex/cloud-mcp` 的 `8112360` 已归档现网备注读取与时段写入；第一批 Daily Settle 在 `19f225e`。`master` 保持默认分支，快进须另行批准。
+- **版本边界**：Chrome 扩展源码 manifest 为 `0.4.0`；2026-12-28 通过 [Google 官方更新服务](https://clients2.google.com/service/update2/crx)只读核对，Windows 和 macOS 的 `0.3.4` 请求均收到 `0.4.0` 更新。不据此推断商店后台状态或任何日用控件已更新。`687b90d` 的商店包与包含 `19f225e` 的后续本机解包候选不是同一个构建。根工具包和冻结的 Desktop 源码均为 `0.3.4`，不随 Chrome 调整。云端 MCP npm 包标记为 `0.1.0`，实际发布以 Cloud Run 修订、镜像摘要及归档源码识别。
+- **承流修订（2026-12-28 核对）**：MCP 为 `timewhere-cloud-mcp-schedule-e64f950a`，issuer 为 `timewhere-mcp-issuer-rt24-2441bb98`，各承接 100% 流量。[云端方案](docs/specs/FEATURE_SPEC_CLOUD_MCP.md)记录构建和回滚证据。归一 Git 分支不表示这些服务或 Chrome 商店已经更新。
+- **冻结与发布**：WebDev、旧 Sidebar 拆分实验、Desktop 本地 MCP 和 Mac 打包线冻结；`gh-pages` 独立维护。保持 [D-046](DECISIONS.md) 的旧客户端兼容边界，不改 Drive 同步协议，不部署、不送审、不替换日用控件。版本证据及待交接事项见 [TASK_BOARD.md](TASK_BOARD.md)。
 
 ## Collaboration Model
 
