@@ -17,6 +17,8 @@ const recoveryDeadlineMs = 40000;
 const recoveryReadLimitMs = 5000;
 const duration = z.number().int().min(5).max(480).optional()
     .describe('Planned duration in whole minutes. On create, omit for 45 minutes; on update, omit to preserve.');
+const scheduleTime = z.string().length(5).regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).nullable().optional()
+    .describe('Local clock time in 24-hour HH:mm (e.g. 09:00 for 9 AM Beijing time). No UTC conversion or date changes. On update, omit to preserve or send null to clear.');
 const date = z.iso.date().nullable();
 const dateFields = {
     start_date: date.optional().describe('Start date; if only this date is provided and the due date is empty, use the same date.'),
@@ -24,9 +26,11 @@ const dateFields = {
 };
 const progress = z.enum(['not_started', 'in_progress', 'completed']);
 const id = z.union([z.string().min(1).max(160), z.number().int().safe()]);
-export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, notes, duration, ...dateFields });
+export const createTaskInput = spaceInput.extend({ ...fields, title, plan_id: id, notes, duration,
+    schedule_time: scheduleTime, ...dateFields });
 export const patchTaskInput = detailInput.extend({ ...fields, ...version, patch: z.strictObject({
-    title: title.optional(), progress: progress.optional(), plan_id: id.optional(), notes, duration, ...dateFields
+    title: title.optional(), progress: progress.optional(), plan_id: id.optional(), notes, duration,
+    schedule_time: scheduleTime, ...dateFields
 }).refine(p => Object.keys(p).length > 0) });
 export const transitionInput = detailInput.extend({ ...fields, ...version });
 export const deleteTaskInput = transitionInput.extend({ user_confirmed: z.literal(true) });
@@ -131,7 +135,8 @@ function mutate(doc: Snapshot, command: Command, now: string) {
                 start_date: null, due_date: null, deadline: null, ...dateChanges(command.input),
                 subject: plan.subject ?? null, bucket_id: null, arranged_date: null,
                 progress: 'not_started', status: 'pending', completed_at: null, priority: 'medium', source: 'manual',
-                readonly: false, notes: command.input.notes ?? '', labels: [], checklist: [], schedule_time: null,
+                readonly: false, notes: command.input.notes ?? '', labels: [], checklist: [],
+                schedule_time: command.input.schedule_time ?? null,
                 duration: command.input.duration ?? defaultDuration,
                 created_at: now, updated_at: now };
             recovery = { kind: command.kind, taskId, record };

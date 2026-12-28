@@ -19,6 +19,8 @@ P1 服务通过 Streamable HTTP 提供四个工具。
 
 手工任务可在创建时传 `duration`，或用 `patch.duration` 单独修改。单位为分钟，只接受 `5–480` 的整数；创建省略时仍是固定 `45`，不读取客户端默认时长设置，更新省略时保留原值。不自动从标题或备注推断。时长写入沿用版本校验、写锁、幂等与回读，不改变同步记录格式。
 
+手工任务可在创建时传 `schedule_time`，或用 `patch.schedule_time` 单独修改。使用 24 小时制本地钟表时间 `HH:mm`，例如北京时间上午九点传 `"09:00"`；原样保存，不转成 UTC。单改时段不修改开始日、截止日或排程日。创建省略时留空，更新省略时保留原值，显式传 `null` 清空。用 `timewhere_task_get` 回读。
+
 ### 任务字段对照
 
 下表的云端契约适用于获得写资格的 A/B/C；各空间使用同一套 schema，不各自放宽权限。Desktop MCP 是 `codex/mdp-agent-interface` 的实现参考，当前云端分支不含该 stdio 入口。Planner 表示 Chrome 与 Electron 共用的本地任务界面或排程。
@@ -28,7 +30,8 @@ P1 服务通过 Streamable HTTP 提供四个工具。
 | `title`、`plan_id`、`start_date`、`due_date`、`notes` | 创建、修改；原地迁移及日期补齐按上述规则 | Desktop 可创建和修改，创建须有截止日；Planner 经本地任务与计划操作维护。 |
 | `duration` | 创建、修改；详情回读 | Desktop 创建接受数值并给出 `45` 回退，更新允传但没有相同的范围校验；Planner 详情时长输入声明 `5–480`，本地新增入口可能采用配置值。 |
 | `progress` | 创建固定 `not_started`；可用补丁或开始、完成、重开操作修改，服务维护 `status` 和 `completed_at` | Desktop 同样固定创建状态并提供修改；Planner 可操作进度。 |
-| `priority`、`bucket_id`、`schedule_time`、`checklist`、`labels` | 详情可读，不能通过云端创建/更新传入；新建仍保留原默认值 | Desktop 支持创建和修改；Planner 可编辑。Bucket 和标签依赖所属 Plan；清单可能含客户端附加字段，不能安全地把详情投影当作全量写回。 |
+| `schedule_time` | 创建、修改、清空；详情回读 | Desktop 和 Planner 使用同一个本地时段字段。 |
+| `priority`、`bucket_id`、`checklist`、`labels` | 详情可读，不能通过云端创建/更新传入；新建仍保留原默认值 | Desktop 支持创建和修改；Planner 可编辑。Bucket 和标签依赖所属 Plan；清单可能含客户端附加字段，不能安全地把详情投影当作全量写回。 |
 | `arranged_date` | 详情可读，不能创建/修改；不等于 `start_date` | Desktop 创建 schema 未开放，更新允许；本地排程可维护。 |
 | `description` | 详情可读，不能直接写。与 `notes` 分别存储，读取时仅在对应字段缺失时回退到另一字段 | Desktop 允许传入两字段；Planner 主要编辑 `notes`，也能显示旧描述里的链接。 |
 | 系统与来源字段 | `id`、时间戳、`status`、兼容字段 `deadline`、派生学科、来源标识、只读标记及同步元数据不作为自由补丁字段 | 不从本地实现继承额外写权限。云端对 ManageBac 仍只允许进度更新，其他来源/只读任务继续受保护。 |

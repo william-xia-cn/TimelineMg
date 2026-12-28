@@ -368,6 +368,87 @@ test('MCP duration accepts bounded whole minutes and survives readback and clien
     assert.equal(s.transports.get('c')!.writes, 0);
 });
 
+test('MCP writes Beijing clock time independently of dates and preserves omitted fields', async t => {
+    const s = setup();
+    const space_id = 'pilot-b';
+    s.spaces.get(space_id)!.timezone = 'Asia/Shanghai';
+    const drive = s.transports.get('b')!;
+    const original = { id: 'scheduled-fixture', title: 'Synthetic', plan_id: 1, source: 'manual',
+        start_date: '2026-02-01', arranged_date: '2026-02-02', due_date: '2026-02-03', deadline: '2026-02-03',
+        schedule_time: '14:30', duration: 65, notes: 'Fixture note', description: 'Separate detail',
+        progress: 'in_progress', labels: [9], checklist: [{ id: 'item', title: 'Fixture item', checked: true }] };
+    const doc = fixture();
+    drive.bytes = Buffer.from(JSON.stringify({ ...doc, entities: { ...doc.entities,
+        'tasks:scheduled-fixture': synthetic('tasks', original) } }));
+    const queries = new Queries(s.store, s.google, s.vault, Buffer.alloc(32, 42));
+    const http = createCloudMcp({ origin: 'http://127.0.0.1', issuer: 'https://fixture.invalid', queries,
+        connections: new Connections(s.store, s.google, s.vault), store: s.store, writes: s.writer(['b']),
+        verify: async () => s.b });
+    http.listen(0, '127.0.0.1');
+    await once(http, 'listening');
+    t.after(() => { http.closeAllConnections(); http.close(); });
+    const client = new Client({ name: 'fixture', version: '1' });
+    t.after(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${(http.address() as { port: number }).port}/mcp`),
+        { requestInit: { headers: { Authorization: 'Bearer fixture' } } }));
+    const call = (verb: string, args: Record<string, unknown>) =>
+        client.callTool({ name: 'timewhere_task_' + verb, arguments: args });
+    const catalog = (await client.listTools()).tools;
+    const findSchema = (verb: string) => catalog.find(tool => tool.name === 'timewhere_task_' + verb)?.inputSchema.properties;
+    const patchSchema = findSchema('update')?.patch as { properties?: Record<string, unknown> } | undefined;
+    assert.ok(findSchema('create')?.schedule_time);
+    assert.ok(patchSchema?.properties?.schedule_time);
+    const read = async (task_id: string) => {
+        const res = await call('get', { space_id, task_id });
+        assert.equal((res.structuredContent as { status?: string } | undefined)?.status, 'ok');
+        return res.structuredContent as { snapshot_version: string; task: Record<string, unknown> };
+    };
+    const before = await read(original.id);
+    const edit = { space_id, task_id: original.id, expected_snapshot_version: before.snapshot_version, idempotency_key: 'time-only' };
+    const newArgs = { ...data, space_id };
+    for (const schedule_time of ['', '9:00', '24:00', '12:60', '09:00:00', '09:00+08:00', '09:00\n', 900]) {
+        assert.equal((await call('create', { ...newArgs, schedule_time })).isError, true);
+        assert.equal((await call('update', { ...edit, patch: { schedule_time } })).isError, true);
+    }
+    assert.equal(drive.writes, 0);
+    assert.deepEqual((await call('update', { ...edit, task_id: 'mb', patch: { schedule_time: '09:00' } })).structuredContent,
+        { status: 'error', reason: 'source_task_readonly' });
+    const createdRes = await call('create', { ...newArgs, schedule_time: '09:00' });
+    const created = createdRes.structuredContent as { status: string; task_id: string };
+    assert.equal(created.status, 'ok');
+    const fresh = (await read(created.task_id)).task;
+    assert.equal(fresh.schedule_time, '09:00');
+    assert.equal(fresh.start_date, null);
+    assert.equal(fresh.due_date, null);
+
+    const latest = await read(original.id);
+    assert.deepEqual(latest.task, before.task);
+    const update = { ...edit, expected_snapshot_version: latest.snapshot_version, patch: { schedule_time: '09:00' } };
+    const receipt = await call('update', update);
+    assert.equal((receipt.structuredContent as { status?: string } | undefined)?.status, 'ok');
+    assert.deepEqual((await call('update', update)).structuredContent,
+        { ...receipt.structuredContent as { status: string }, replayed: true });
+    const after = await read(original.id);
+    assert.deepEqual(after.task, { ...before.task, schedule_time: '09:00', updated_at: after.task.updated_at });
+    const stored = JSON.parse(drive.bytes.toString()).entities['tasks:' + original.id].record;
+    assert.deepEqual(stored, { ...original, schedule_time: '09:00', updated_at: after.task.updated_at });
+
+    const dateOnly = await call('update', { ...edit, idempotency_key: 'date-only', expected_snapshot_version: after.snapshot_version,
+        patch: { due_date: '2026-02-04' } });
+    assert.equal((dateOnly.structuredContent as { status?: string } | undefined)?.status, 'ok');
+    const later = await read(original.id);
+    assert.deepEqual(later.task, { ...after.task, due_date: '2026-02-04', updated_at: later.task.updated_at });
+    const clearTime = await call('update', { ...edit, idempotency_key: 'clear-time', expected_snapshot_version: later.snapshot_version,
+        patch: { schedule_time: null } });
+    assert.equal((clearTime.structuredContent as { status?: string } | undefined)?.status, 'ok');
+    const cleared = await read(original.id);
+    assert.deepEqual(cleared.task, { ...later.task, schedule_time: null, updated_at: cleared.task.updated_at });
+    assert.equal(drive.writes, 4);
+    assert.equal(s.transport.writes, 0);
+    assert.equal(s.transports.get('c')!.writes, 0);
+});
+
 test('Drive journals replay across instances, reject conflicting keys, and keep unverified uploads blocked', async () => {
     const events: Parameters<WriteLogger>[0][] = [];
     const s = setup(event => events.push(event));
