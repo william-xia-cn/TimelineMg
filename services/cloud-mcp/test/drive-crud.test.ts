@@ -5,7 +5,8 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { Firestore } from '@google-cloud/firestore';
+import { firestoreDouble } from './firestore-double.js';
+import { scanSpace } from '../src/protection-scan.js';
 import { Connections } from '../src/connection.js';
 import { Google } from '../src/google.js';
 import { CODEX_CLIENT, MANAGE_CLIENT, pilotSubject } from '../src/issuer.js';
@@ -29,40 +30,6 @@ const fixture = () => ({ schema: 'timewhere-sync-v1', version: 1, manifest: { so
         'tasks:mb': synthetic('tasks', { id: 'mb', source: 'managebac', title: 'Protected', due_date: '2026-12-01' })
     }, tombstones: {} });
 
-// Transactional fake, retained across simulated service instances. No production credentials or network.
-function firestoreDouble() {
-    type Ref = { key: string; collection(name: string): Collection };
-    type Collection = { doc(id: string): Ref };
-    const docs = new Map<string, Record<string, unknown>>();
-    const hooks = { beforeCommit: (_next: typeof docs) => {}, afterCommit: (_next: typeof docs) => {} };
-    const collection = (prefix: string): Collection => ({ doc: id => ({
-        key: prefix + '/' + id, collection: name => collection(prefix + '/' + id + '/' + name)
-    }) });
-    let queue = Promise.resolve();
-    const db = { collection, runTransaction<T>(action: (tx: object) => Promise<T>) {
-        const run = queue.then(async () => {
-            const next = new Map(docs);
-            const get = (ref: Ref) => ({ exists: next.has(ref.key), get: (field: string) => next.get(ref.key)?.[field] });
-            const result = await action({
-                get, getAll: (...refs: Ref[]) => refs.map(get),
-                create(ref: Ref, fields: Record<string, unknown>) {
-                    assert.ok(!next.has(ref.key)); next.set(ref.key, fields);
-                },
-                update(ref: Ref, fields: Record<string, unknown>) { next.set(ref.key, { ...next.get(ref.key), ...fields }); },
-                delete(ref: Ref) { next.delete(ref.key); }
-            });
-            hooks.beforeCommit(next);
-            docs.clear();
-            for (const [key, value] of next) docs.set(key, value);
-            hooks.afterCommit(next);
-            return result;
-        });
-        queue = run.then(() => {}, () => {});
-        return run;
-    } } as unknown as Firestore;
-    return { db, docs, hooks };
-}
-
 function setup(writeLogger: WriteLogger = () => {}) {
     const { db, docs, hooks } = firestoreDouble();
     const a: Caller = { subject: pilotSubject('fixture-a'), clientId: CODEX_CLIENT, scopes: ['tasks.read'] };
@@ -78,7 +45,20 @@ function setup(writeLogger: WriteLogger = () => {}) {
     const store: Store = { getSpace: async id => spaces.get(id) ?? null, listOwnedSpaces: async subject =>
         [...spaces.values()].filter(space => space.ownerSubject === subject), saveAttempt: unused,
         consumeAttempt: unused, connect: unused, disconnect: unused };
-    const vault: CredentialVault = { encrypt: async () => 'sealed-synthetic', decrypt: async spaceId => spaceId };
+    const sealed = new Map<string, string>();
+    const vault: CredentialVault = {
+        encrypt: async (context, plaintext) => {
+            const ciphertext = 'sealed-synthetic-' + sealed.size;
+            sealed.set(context + ':' + ciphertext, plaintext);
+            return ciphertext;
+        },
+        decrypt: async (context, ciphertext) => {
+            if (ciphertext === 'synthetic') return context;
+            const data = sealed.get(context + ':' + ciphertext);
+            if (!data) throw Error('invalid context');
+            return data;
+        }
+    };
     const transports = new Map(['a', 'b', 'c'].map(suffix => [suffix, {
         bytes: Buffer.from(JSON.stringify(fixture())), version: 1, writes: 0, downloads: 0, downloadStatus: 200,
         onDownload: (_signal?: AbortSignal | null) => {}, onVersion: () => {},
@@ -120,7 +100,7 @@ function setup(writeLogger: WriteLogger = () => {}) {
             transport.bytes = Buffer.from(init?.body as Uint8Array);
             transport.version++;
             await transport.onUpload();
-            return Response.json({ id: file }, { status: transport.uploadStatus });
+            return Response.json({ id: file, headRevisionId: String(transport.version) }, { status: transport.uploadStatus });
         } });
     const writer = (enabled = ['a']) => {
         const env = Object.fromEntries(enabled.flatMap(suffix => {
@@ -129,11 +109,204 @@ function setup(writeLogger: WriteLogger = () => {}) {
         }));
         return new TaskWrites(pilotWriteGrants(env), store, google, vault, new FirestoreWriteJournal(db), undefined, writeLogger);
     };
-    return { a, b, c, docs, hooks, writer, transport: transports.get('a')!, transports, spaces, google, vault, store, driveCalls: () => driveCalls };
+    const grants = new Map([['pilot-a', { subject: a.subject, fileId: 'fixture-file-a' }]]);
+    const scan = (now: number) => scanSpace({ grants, store, vault, google, db }, 'pilot-a', now);
+    return { a, b, c, docs, hooks, writer, scan, transport: transports.get('a')!, transports, spaces, google, vault, store, driveCalls: () => driveCalls };
 }
 const data = { space_id: 'pilot-a', plan_id: 1, title: 'New', idempotency_key: 'create' };
 const create = { kind: 'create', input: data } as const;
 const reason = (code: string) => ({ reason: code });
+
+function external(s: ReturnType<typeof setup>, edit: (doc: {
+    entities: Record<string, ReturnType<typeof synthetic>>; tombstones: Record<string, unknown>;
+}) => void) {
+    const doc = JSON.parse(s.transport.bytes.toString());
+    edit(doc);
+    doc.cloud_updated_at = '2026-12-30T12:00:00.000Z';
+    s.transport.bytes = Buffer.from(JSON.stringify(doc));
+    s.transport.version++;
+}
+
+test('only the intended effect must survive unrelated edits, including a lost create response', async () => {
+    const s = setup();
+    s.transport.onUpload = () => {
+        external(s, doc => { doc.entities['habits:h'].record.marker = 'changed'; });
+        throw Error('lost response');
+    };
+    const created = await s.writer().execute(s.a, create);
+    assert.equal(created.snapshot_version, snapshotDigest(s.transport.bytes));
+    assert.equal(created.cloud_updated_at, '2026-12-30T12:00:00.000Z');
+    const key = 'tasks:' + created.task_id;
+    const edit = { kind: 'update', input: { task_id: created.task_id, space_id: data.space_id, idempotency_key: 'edit',
+        expected_snapshot_version: created.snapshot_version, patch: { duration: 120 } } } as const;
+    s.transport.onUpload = () => external(s, doc => { doc.entities[key].record.title = 'external'; });
+    const updated = await s.writer().execute(s.a, edit);
+    assert.equal(updated.snapshot_version, snapshotDigest(s.transport.bytes));
+    assert.equal((await s.writer().execute(s.a, edit)).replayed, true);
+    s.transport.onUpload = () => external(s, doc => { delete doc.entities['habits:h']; });
+    const deleted = await s.writer().execute(s.a, { kind: 'delete', input: { task_id: created.task_id,
+        space_id: data.space_id, idempotency_key: 'remove', expected_snapshot_version: updated.snapshot_version, user_confirmed: true } });
+    assert.equal(deleted.snapshot_version, snapshotDigest(s.transport.bytes));
+    assert.equal(s.transport.writes, 3);
+    assert.equal(s.docs.has('timewhereMcpWriteLocks/pilot-a'), false);
+    assert.equal([...s.docs.values()].filter(row => row.status === 'verified' &&
+        (row.watch as { confirmation: string }).confirmation === 'target').length, 3);
+    assert.deepEqual(await s.scan(Date.now() + 31_000), { superseded: 2, intact: 1 });
+});
+
+test('update replay checks actual changed fields and legacy dependent fields without rewriting', async () => {
+    const s = setup();
+    const original = await s.writer().execute(s.a, create);
+    const key = 'tasks:' + original.task_id;
+    const command = { kind: 'update', input: { task_id: original.task_id, space_id: data.space_id,
+        idempotency_key: 'dates', expected_snapshot_version: original.snapshot_version,
+        patch: { due_date: '2027-01-08', notes: 'private synthetic text' } } } as const;
+    await s.writer().execute(s.a, command);
+    const updated = s.transport.bytes;
+    for (const field of ['start_date', 'deadline', 'due_date', 'notes']) {
+        s.transport.bytes = updated;
+        external(s, doc => { doc.entities[key].record[field] = null; });
+        await assert.rejects(s.writer().execute(s.a, command), reason('replay_task_changed'));
+    }
+    assert.equal(s.transport.writes, 2);
+    assert.doesNotMatch(JSON.stringify([...s.docs]), /private synthetic text|fixture-file/);
+});
+
+test('an unacknowledged upload cannot be confirmed by matching a pre-existing property', async () => {
+    const s = setup();
+    const original = await s.writer().execute(s.a, create);
+    const before = s.transport.bytes;
+    s.transport.onUpload = () => {
+        s.transport.bytes = before;
+        external(s, doc => { delete doc.entities['habits:h']; });
+        throw Error('not delivered');
+    };
+    await assert.rejects(s.writer().execute(s.a, { kind: 'update', input: {
+        task_id: original.task_id, space_id: data.space_id, idempotency_key: 'ambiguous',
+        expected_snapshot_version: original.snapshot_version, patch: { duration: 45 }
+    } }), reason('write_review_required'));
+    assert.equal(s.docs.get('timewhereMcpWriteLocks/pilot-a')?.status, 'pending');
+    await s.scan(Date.now() + 32_000);
+    assert.equal(s.docs.get('timewhereMcpWriteLocks/pilot-a')?.status, 'pending');
+    assert.equal(s.transport.writes, 2);
+});
+
+test('one snapshot per space: detect reversion vs a different value, newer writes supersede per field, never compensate', async () => {
+    const s = setup();
+    const first = await s.writer().execute(s.a, create);
+    const key = 'tasks:' + first.task_id;
+    const patch = (idempotency_key: string, changes: { duration: number; notes?: string }) =>
+        s.writer().execute(s.a, { kind: 'update', input: { idempotency_key, task_id: first.task_id, space_id: data.space_id,
+            expected_snapshot_version: snapshotDigest(s.transport.bytes), patch: changes } });
+    await patch('first', { duration: 120, notes: 'private' });
+    await patch('second', { duration: 75 });
+    const now = Date.now();
+    const reads = s.transport.downloads;
+    assert.deepEqual(await s.scan(now), {});
+    const parallel = await Promise.all([s.scan(now + 31_000), s.scan(now + 31_000)]);
+    assert.equal(parallel.reduce((n, row) => n + (row.intact ?? 0), 0), 3);
+    const after = s.transport.downloads;
+    assert.ok(after - reads <= 2);
+    assert.deepEqual(await s.scan(now + 181_000), { intact: 3 });
+    assert.equal(s.transport.downloads, after);
+    external(s, doc => { Object.assign(doc.entities[key].record, { notes: '', duration: 150 }); });
+    assert.deepEqual(await s.scan(now + 601_000), { intact: 1, reverted: 1, changed: 1 });
+    assert.equal(s.transport.downloads, after + 1);
+    external(s, doc => { delete doc.entities[key]; });
+    assert.deepEqual(await s.scan(now + 3_601_000), { missing: 3 });
+    external(s, doc => { doc.tombstones[key] = { table: 'tasks', id: first.task_id, deleted_at: new Date().toISOString() }; });
+    assert.deepEqual(await s.scan(now + 7_202_000), { deleted: 3 });
+    assert.deepEqual(await s.scan(now + 86_401_000), { expired: 3 });
+    assert.deepEqual(await s.scan(now + 86_402_000), {});
+    assert.equal(s.transport.writes, 3);
+});
+
+test('delete monitoring distinguishes lost marker, reappearance and ambiguous states; no re-delete', async () => {
+    const s = setup();
+    const first = await s.writer().execute(s.a, create);
+    const key = 'tasks:' + first.task_id;
+    const before = s.transport.bytes;
+    await s.writer().execute(s.a, { kind: 'delete', input: { task_id: first.task_id, space_id: data.space_id,
+        expected_snapshot_version: first.snapshot_version, user_confirmed: true, idempotency_key: 'delete' } });
+    const now = Date.now();
+    external(s, doc => { delete doc.tombstones[key]; });
+    assert.deepEqual(await s.scan(now + 31_000), { superseded: 1, marker_missing: 1 });
+    s.transport.bytes = before;
+    s.transport.version++;
+    assert.deepEqual(await s.scan(now + 181_000), { reappeared: 1 });
+    external(s, doc => { doc.tombstones[key] = {}; });
+    assert.deepEqual(await s.scan(now + 86_401_000), { inconsistent: 1 });
+    assert.equal(s.transport.writes, 2);
+});
+
+test('protection rejects an account switch and stops checking obsolete generations', async () => {
+    const s = setup();
+    await s.writer().execute(s.a, create);
+    const now = Date.now() + 31_000;
+    const calls = s.driveCalls();
+    const space = s.spaces.get('pilot-a')!;
+    space.ownerSubject = s.b.subject;
+    await assert.rejects(s.scan(now), reason('access_denied'));
+    space.ownerSubject = s.a.subject;
+    space.generation++;
+    assert.deepEqual(await s.scan(now), { binding_changed: 1 });
+    assert.equal(s.driveCalls(), calls);
+    assert.equal(s.transports.get('b')?.downloads, 0);
+});
+
+test('sampling cannot see a transient loss or distinguish a deliberate return to the old value', async () => {
+    const s = setup();
+    const created = await s.writer().execute(s.a, create);
+    const key = 'tasks:' + created.task_id;
+    const before = s.transport.bytes;
+    await s.writer().execute(s.a, { kind: 'update', input: { space_id: data.space_id, task_id: created.task_id,
+        idempotency_key: 'new-duration', expected_snapshot_version: created.snapshot_version, patch: { duration: 120 } } });
+    const after = s.transport.bytes;
+    const now = Date.now();
+    s.transport.bytes = before;
+    s.transport.version++;
+    s.transport.bytes = after;
+    s.transport.version++;
+    assert.deepEqual(await s.scan(now + 31_000), { intact: 2 });
+    s.transport.bytes = before;
+    s.transport.version++;
+    const stale = await s.scan(now + 181_000);
+    s.transport.bytes = after;
+    external(s, doc => { Object.assign(doc.entities[key].record, { duration: 45, updated_at: new Date().toISOString() }); });
+    assert.deepEqual(stale, { intact: 1, reverted: 1 });
+    assert.deepEqual(await s.scan(now + 601_000), stale);
+    assert.equal(s.transport.writes, 2);
+});
+
+test('a failed read or changed binding while scanning does not close the check or release a lock', async () => {
+    const s = setup();
+    await s.writer().execute(s.a, create);
+    const now = Date.now() + 31_000;
+    const receipts = [...s.docs];
+    s.transport.downloadStatus = 503;
+    await assert.rejects(s.scan(now), reason('drive_unavailable'));
+    s.transport.downloadStatus = 200;
+    s.transport.onDownload = () => { s.spaces.get('pilot-a')!.generation++; };
+    await assert.rejects(s.scan(now), reason('connection_changed'));
+    assert.deepEqual([...s.docs], receipts);
+    assert.equal(s.transport.writes, 1);
+});
+
+test('a lost update response followed by a different task edit confirms the unchanged target only', async () => {
+    const s = setup();
+    const first = await s.writer().execute(s.a, create);
+    s.transport.onUpload = () => {
+        external(s, doc => { delete doc.entities['habits:h']; });
+        throw Error('lost response');
+    };
+    const command = { kind: 'update', input: { space_id: data.space_id, task_id: first.task_id,
+        expected_snapshot_version: first.snapshot_version, patch: { duration: 120 }, idempotency_key: 'timeout' } } as const;
+    const result = await s.writer().execute(s.a, command);
+    assert.equal(result.snapshot_version, snapshotDigest(s.transport.bytes));
+    assert.equal((await s.writer().execute(s.a, command)).replayed, true);
+    assert.equal(s.docs.has('timewhereMcpWriteLocks/pilot-a'), false);
+    assert.equal(s.transport.writes, 2);
+});
 
 test('HTTP MCP exposes approved CRUD only to the bound pilot; mutations stay compatible with Chrome v1', async t => {
     const s = setup();

@@ -201,13 +201,18 @@ export class Google {
         return { revision: result.headRevisionId, checksum: result.md5Checksum };
     }
 
-    async replaceBoundSyncFile(fileId: string, accessToken: string, bytes: Buffer): Promise<void> {
+    async replaceBoundSyncFile(fileId: string, accessToken: string, bytes: Buffer): Promise<string | undefined> {
         if (bytes.length > MAX_DOCUMENT_BYTES) throw new ServiceError('upstream_response_too_large');
-        const { status } = await this.request(`https://www.googleapis.com/upload/drive/v3/files/${boundId(fileId)}?uploadType=media&fields=id`, {
+        const { status, body } = await this.request(`https://www.googleapis.com/upload/drive/v3/files/${boundId(fileId)}?uploadType=media&fields=id,headRevisionId`, {
             method: 'PATCH', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
             body: new Uint8Array(bytes)
         });
         if (status === 429 || status >= 500) throw new ServiceError('drive_unavailable');
         if (status !== 200) throw new ServiceError('drive_write_unverified');
+        // Optional provenance, never a reason to repeat an acknowledged upload.
+        try {
+            const result = parseResponse(body);
+            if (result.id === fileId && typeof result.headRevisionId === 'string') return result.headRevisionId;
+        } catch { /* Confirmation still requires downloading the current content. */ }
     }
 }
