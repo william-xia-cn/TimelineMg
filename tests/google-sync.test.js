@@ -179,6 +179,271 @@ function read(relPath) {
     return fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
 }
 
+async function chromeReliability() {
+    const check = require('node:assert/strict');
+    const platform = global.TimeWherePlatform;
+    global.TimeWherePlatform = { name: 'chrome-extension' };
+    try {
+        const api = GoogleSync;
+        check.equal(api.isChromeDisconnected({ status: 'connected', disconnected_at: '2026-01-01', connected_at: '2026-02-01' }), false);
+        check.equal(api.isChromeDisconnected({ status: 'failed', disconnected_at: '2026-02-01', connected_at: '2026-01-01' }), true);
+        const key = 'tasks:task-1';
+        const setup = async () => {
+            const db = new FakeDB(), drive = makeDriveClient();
+            const sync = () => api.runAutoSync(db, drive);
+            const edit = async duration => {
+                const row = await db.db.tasks.get('task-1');
+                row.duration = duration;
+                await api.markEntityDirty(db, 'tasks', row.id, row);
+            };
+            await sync();
+            return { db, drive, sync, edit, meta: () => db.settings.google_sync_meta[key] };
+        };
+        const calls = [];
+        const auth = api.createTimeWherePlatformAuthAdapter({
+            name: 'chrome-extension',
+            auth: {
+                async getGoogleToken({ interactive }) { calls.push(interactive); return { token: 'synthetic' }; },
+                async invalidateGoogleToken() { calls.push('evict'); }
+            }
+        });
+        let requests = 0;
+        const client = api.createDriveAppDataClient({ authAdapter: auth, fetchImpl: async () =>
+            ++requests === 1 ? Response.json({}, { status: 401 }) : Response.json({ files: [] }) });
+        await client.findJsonFile(api.SYNC_FILE_NAME);
+        check.deepEqual(calls, [false, 'evict', false]);
+        const denied = api.createDriveAppDataClient({ authAdapter: auth, fetchImpl: async () => Response.json({}, { status: 401 }) });
+        await check.rejects(denied.findJsonFile(api.SYNC_FILE_NAME), { code: 'google_reconnect_required' });
+        check.equal(calls.filter(x => x === false).length, 4);
+        check.ok(SyncRuntimeService.isRetryableSyncError(new TypeError('Failed to fetch')));
+        const s = await setup();
+        const runtime = SyncRuntimeService.createSyncRuntimeService({
+            api, db: s.db, platform_scope: 'chrome_page_runtime', driveClientFactory: () => s.drive
+        });
+        await api.saveGoogleSyncState(s.db, { status: 'not_configured' });
+        check.equal((await runtime.requestRun({ reason: 'network_online', force: true })).status, 'idle');
+        runtime.stop();
+        await api.saveGoogleSyncState(s.db, { status: 'connected' });
+        await s.edit(35);
+        const upload = s.drive.uploadJsonFile;
+        s.drive.uploadJsonFile = async (...args) => {
+            await s.edit(55);
+            return upload(...args);
+        };
+        await s.sync();
+        check.equal(s.meta().dirty, true);
+        check.equal(s.meta().last_synced_hash, s.drive.state.doc.entities[key].hash);
+        s.drive.uploadJsonFile = upload;
+        await s.sync();
+        check.equal(s.drive.state.doc.entities[key].record.duration, 55);
+        check.equal(s.meta().dirty, false);
+        await s.edit(65);
+        s.drive.uploadJsonFile = async (...args) => {
+            await upload(...args);
+            throw new TypeError('Failed to fetch');
+        };
+        const count = s.drive.state.uploads.length;
+        await s.sync();
+        check.equal(s.drive.state.uploads.length, count + 1);
+        check.equal(s.meta().dirty, false);
+        await s.edit(75);
+        const previous = structuredClone(s.drive.state.doc);
+        s.drive.uploadJsonFile = async (...args) => {
+            const reply = await upload(...args);
+            s.drive.state.doc = previous;
+            return reply;
+        };
+        await check.rejects(s.sync(), { code: 'google_write_unconfirmed' });
+        check.equal(s.meta().dirty, true);
+        s.drive.state.doc = s.drive.state.uploads.at(-1).json;
+        await s.sync();
+        check.equal(s.meta().dirty, false);
+        const remote = s.drive.state.doc.entities[key];
+        remote.record.notes = 'cloud only';
+        remote.hash = api.hashValue(remote.record);
+        check.equal((await s.sync()).status, 'synced');
+        check.equal((await s.db.db.tasks.get('task-1')).notes, 'cloud only');
+        const d = await setup();
+        await d.edit(85);
+        const originalUpload = d.drive.uploadJsonFile;
+        d.drive.uploadJsonFile = async (...args) => {
+            const row = await d.db.db.tasks.get('task-1');
+            await d.db.db.tasks.delete(row.id);
+            await api.markEntityDeleted(d.db, 'tasks', row.id, row);
+            return originalUpload(...args);
+        };
+        check.equal((await d.sync()).status, 'pending_retry');
+        check.equal(d.meta(), undefined);
+        d.drive.uploadJsonFile = originalUpload;
+        check.equal((await d.sync()).status, 'synced');
+        check.ok(d.drive.state.doc.tombstones[key]);
+        check.equal((await d.sync()).status, 'up_to_date');
+        const r = await setup();
+        const originalRead = r.drive.downloadJsonFile;
+        const item = r.drive.state.doc.entities[key];
+        item.record.notes = 'remote edit';
+        item.hash = api.hashValue(item.record);
+        r.drive.downloadJsonFile = async name => {
+            await r.edit(95);
+            return originalRead(name);
+        };
+        await check.rejects(r.sync(), { code: 'google_local_changed' });
+        check.equal((await r.db.db.tasks.get('task-1')).duration, 95);
+        r.drive.downloadJsonFile = originalRead;
+        check.equal((await r.sync()).status, 'synced');
+        check.equal((await r.db.db.tasks.get('task-1')).notes, 'remote edit');
+        check.equal(r.drive.state.doc.entities[key].record.duration, 95);
+        check.equal((await r.sync()).status, 'up_to_date');
+        assert('Concurrent duration and notes edits merge without manual intervention', true);
+        const changeCloud = (fixture, patch) => {
+            const entity = fixture.drive.state.doc.entities[key];
+            Object.assign(entity.record, patch);
+            entity.last_synced_hash = entity.hash = api.hashValue(entity.record);
+        };
+        const addIndependent = async fixture => {
+            const other = { id: 'independent', plan_id: 1, title: 'Independent' };
+            await fixture.db.db.tasks.put(other);
+            await api.markEntityDirty(fixture.db, 'tasks', other.id, other);
+        };
+        const dates = await setup();
+        const localDate = await dates.db.db.tasks.get('task-1');
+        localDate.start_date = '2026-05-18';
+        await api.markEntityDirty(dates.db, 'tasks', localDate.id, localDate);
+        changeCloud(dates, { due_date: '2026-05-17', deadline: '2026-05-17' });
+        await dates.sync();
+        const settled = await dates.db.db.tasks.get('task-1');
+        check.equal(settled.start_date, undefined);
+        check.equal(settled.due_date, '2026-05-17');
+        check.equal(dates.db.settings.google_sync_recovery[0].record.start_date, '2026-05-18');
+        assert('Split date edits cannot create an inverted task window', true);
+        const derived = await setup();
+        const arranged = await derived.db.db.tasks.get('task-1');
+        arranged.start_date = '2026-05-16';
+        await api.markEntityDirty(derived.db, 'tasks', arranged.id, arranged, {
+            googleSyncDerivedFields: ['start_date'], googleSyncDerivedBaseRecord: {}, changedFields: ['start_date']
+        });
+        changeCloud(derived, { start_date: '2026-05-17' });
+        await derived.sync();
+        check.equal((await derived.db.db.tasks.get('task-1')).start_date, '2026-05-17');
+        check.equal(derived.meta().derived_fields, undefined);
+        assert('Remote manual dates take precedence over local automatic scheduling', true);
+        const clockOnly = await setup();
+        const clockTask = await clockOnly.db.db.tasks.get('task-1');
+        clockTask.updated_at = '2026-05-18T00:00:00Z';
+        await api.markEntityDirty(clockOnly.db, 'tasks', clockTask.id, clockTask);
+        changeCloud(clockOnly, { updated_at: '2026-05-17T00:00:00Z' });
+        await clockOnly.sync();
+        check.equal(clockOnly.drive.state.uploads.length, 1);
+        check.equal((await clockOnly.sync()).status, 'up_to_date');
+        assert('Timestamp differences alone cannot trigger upload or a manual decision', true);
+        const collision = await setup();
+        await collision.edit(60);
+        changeCloud(collision, { duration: 90 });
+        await addIndependent(collision);
+        await collision.sync();
+        check.equal((await collision.db.db.tasks.get('task-1')).duration, 90);
+        check.ok(collision.drive.state.doc.entities['tasks:independent']);
+        check.ok(collision.db.settings.google_sync_recovery.some(entry => entry.record.duration === 60));
+        check.doesNotMatch(JSON.stringify(collision.drive.state.doc), /base_record|google_sync_recovery/);
+        assert('Same-field collision retains displaced content locally without blocking unrelated writes', true);
+        const missing = await setup();
+        const saved = missing.drive.state.doc.entities[key];
+        delete missing.drive.state.doc.entities[key];
+        await addIndependent(missing);
+        check.equal((await missing.sync()).status, 'pending_retry');
+        check.ok(await missing.db.db.tasks.get('task-1'));
+        check.ok(missing.drive.state.doc.entities['tasks:independent']);
+        await missing.edit(70);
+        check.equal((await missing.sync()).status, 'pending_retry');
+        check.ok(!missing.drive.state.doc.entities[key]);
+        missing.drive.state.doc.entities[key] = saved;
+        await missing.sync();
+        check.equal(missing.drive.state.doc.entities[key].record.duration, 70);
+        missing.drive.state.doc = null;
+        check.equal((await missing.sync()).status, 'pending_retry');
+        check.equal(missing.drive.state.doc, null);
+        assert('Missing cloud records or file are not evidence of deletion or permission to recreate', true);
+        const removed = await setup();
+        await removed.edit(100);
+        removed.drive.state.doc.tombstones[key] = { table: 'tasks', id: 'task-1', deleted_at: new Date().toISOString(),
+            last_synced_hash: removed.meta().last_synced_hash };
+        delete removed.drive.state.doc.entities[key];
+        await removed.sync();
+        check.equal(await removed.db.db.tasks.get('task-1'), null);
+        check.ok(removed.db.settings.google_sync_recovery.some(entry => entry.record.duration === 100));
+        check.equal((await removed.sync()).status, 'up_to_date');
+        const localDelete = await setup();
+        const deleted = await localDelete.db.db.tasks.get('task-1');
+        await localDelete.db.db.tasks.delete('task-1');
+        await api.markEntityDeleted(localDelete.db, 'tasks', 'task-1', deleted);
+        changeCloud(localDelete, { duration: 130 });
+        await localDelete.sync();
+        check.ok(localDelete.drive.state.doc.tombstones[key]);
+        check.ok(localDelete.db.settings.google_sync_recovery.some(entry => entry.record.duration === 130));
+        check.equal((await localDelete.sync()).status, 'up_to_date');
+        assert('An explicit deletion wins concurrent edits on either side without losing the displaced version', true);
+        const upgraded = await setup();
+        delete upgraded.meta().base_record;
+        await upgraded.edit(65);
+        changeCloud(upgraded, { duration: 85 });
+        await api.saveGoogleSyncConflicts(upgraded.db, [{ key, table: 'tasks', id: 'task-1',
+            local: { record: { id: 'task-1', duration: 25 } } }]);
+        const service = SyncRuntimeService.createSyncRuntimeService({
+            api, db: upgraded.db, platform_scope: 'chrome_page_runtime', driveClientFactory: () => upgraded.drive
+        });
+        check.equal((await service.getStatus()).paused, false);
+        upgraded.db.settings.google_sync_state.last_run_at = new Date(Date.now() - 30000).toISOString();
+        check.equal((await service.requestRun({ reason: 'interval' })).status, 'synced');
+        check.equal((await upgraded.db.db.tasks.get('task-1')).duration, 85);
+        check.deepEqual(upgraded.db.settings.google_sync_conflicts, []);
+        for (const duration of [25, 65]) check.ok(upgraded.db.settings.google_sync_recovery.some(e => e.record.duration === duration));
+        check.equal((await service.requestRun({ reason: 'interval' })).reason, 'already_checked');
+        upgraded.db.settings.google_sync_state.last_run_at = new Date(Date.now() - 30000).toISOString();
+        check.equal((await service.requestRun({ reason: 'interval' })).status, 'up_to_date');
+        service.stop();
+        assert('Legacy conflicts are archived and re-evaluated from live records without pausing the runtime', true);
+        const blocked = await setup();
+        await blocked.edit(105);
+        blocked.drive.uploadJsonFile = async () => { throw Object.assign(Error('401'), { code: 'google_write_auth_retry', retryable: true }); };
+        await check.rejects(blocked.sync(), { code: 'google_write_auth_retry' });
+        check.equal(blocked.meta().dirty, true);
+        const methods = [];
+        const rejected = api.createDriveAppDataClient({ authAdapter: auth, fetchImpl: async (_, opts) => {
+            methods.push(opts.method || 'GET');
+            return opts.method === 'PATCH' ? Response.json({}, { status: 401 }) : Response.json({ files: [{ id: 'fixture' }] });
+        } });
+        await check.rejects(rejected.uploadJsonFile(api.SYNC_FILE_NAME, {}), { code: 'google_write_auth_retry' });
+        check.deepEqual(methods, ['GET', 'PATCH']);
+        for (const change of [{ id: 'replacement' }, { modifiedTime: 'changed' }, { version: '9007199254740993' }]) {
+            let file = { id: 'initial', modifiedTime: 'initial', version: '9007199254740992' };
+            const swapped = api.createDriveAppDataClient({ authAdapter: auth, fetchImpl: async (url, opts) => {
+                check.equal(opts.method || 'GET', 'GET');
+                if (!url.includes('alt=media')) check.match(new URL(url).searchParams.get('fields'), /version/);
+                return Response.json(url.includes('alt=media') ? {} : { files: [file] });
+            } });
+            await swapped.downloadJsonFile(api.SYNC_FILE_NAME);
+            file = { ...file, ...change };
+            await check.rejects(swapped.uploadJsonFile(api.SYNC_FILE_NAME, {}), { code: 'cloud_changed_during_sync' });
+        }
+        const legacy = await setup();
+        legacy.db.settings.google_sync_account_key = null;
+        const profile = { getAccountInfo: async () => ({ account_key: 'fixture', email: 'student@example.invalid' }) };
+        check.equal((await api.checkChromeAccount(legacy.db, profile)).account_key, 'fixture');
+        legacy.db.settings.google_sync_account_email = 'other@example.invalid';
+        await check.rejects(api.checkChromeAccount(legacy.db, profile), { code: 'account_mismatch' });
+        const noToken = api.createTimeWherePlatformAuthAdapter({ name: 'chrome-extension', auth: {
+            async getGoogleToken() { throw Error('network timeout'); }
+        } });
+        await check.rejects(noToken.getToken(), { code: 'google_identity_unavailable', retryable: true });
+        check.equal(GoogleSyncStatusUI._test.deriveDisplayState({
+            syncState: { status: 'failed', reason: 'google_reconnect_required' }, conflicts: [{}]
+        }).state, 'failed');
+        assert('Chrome recovers once, respects disconnect, verifies uploads and preserves later edits', true);
+    } finally {
+        global.TimeWherePlatform = platform;
+    }
+}
+
 async function chromeCadence() {
     const db = new FakeDB();
     const account = db.settings.google_sync_state = { status: 'connected' };
@@ -235,6 +500,7 @@ async function chromeCadence() {
 
 async function run() {
     await chromeCadence();
+    await chromeReliability();
     console.log('\nTimeWhere Google data sync tests\n' + '='.repeat(42));
 
     const fakeDb = new FakeDB();
@@ -864,7 +1130,8 @@ async function run() {
     assert('Settings UI includes cloud upload danger button', settingsHtml.includes('uploadGoogleSyncBtn') && settingsHtml.includes('↑ 上传到云端'));
     assert('Settings UI includes disconnect button', settingsHtml.includes('disconnectGoogleSyncBtn') && settingsHtml.includes('断开连接'));
     assert('Settings UI includes explicit Google authorization revoke button', settingsHtml.includes('revokeGoogleSyncBtn') && settingsHtml.includes('撤销授权'));
-    assert('Settings UI includes conflict processing entry', settingsHtml.includes('processGoogleConflictsBtn') && settingsHtml.includes('处理冲突'));
+    assert('Desktop retains the conflict action; Chrome removes it', settingsHtml.includes('processGoogleConflictsBtn')
+        && settingsScript.includes("if (!isDesktopElectronPlatform()) document.getElementById('processGoogleConflictsBtn')?.remove()"));
     assert('Settings UI includes formal dangerous sync modal', settingsHtml.includes('googleSyncDangerModal') && settingsHtml.includes('googleSyncDangerConfirmInput'));
     assert('Settings UI dangerous modal requires phrase-gated confirmation', settingsScript.includes('updateGoogleSyncDangerConfirmState') && settingsScript.includes("config.phrase"));
     assert('Google upload/download danger actions open modal instead of window.confirm', settingsScript.includes("openGoogleSyncDangerModal('upload')") && settingsScript.includes("openGoogleSyncDangerModal('restore')"));

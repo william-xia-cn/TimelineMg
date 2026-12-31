@@ -88,6 +88,7 @@ function setupEventListeners() {
     document.getElementById('uploadGoogleSyncBtn')?.addEventListener('click', handleUploadGoogleSync);
     document.getElementById('disconnectGoogleSyncBtn')?.addEventListener('click', handleDisconnectGoogleSync);
     document.getElementById('revokeGoogleSyncBtn')?.addEventListener('click', handleRevokeGoogleSyncAuthorization);
+    if (!isDesktopElectronPlatform()) document.getElementById('processGoogleConflictsBtn')?.remove();
     document.getElementById('processGoogleConflictsBtn')?.addEventListener('click', () => {
         showStoredGoogleSyncConflicts({ fallbackSync: true, showHintOnEmpty: true });
     });
@@ -111,6 +112,9 @@ function setupEventListeners() {
         loadGoogleSyncStatus().catch(error => console.warn('刷新 Google 同步状态失败：', error));
     });
     if (!isDesktopElectronPlatform()) {
+        window.addEventListener('focus', () => {
+            if (!googleSyncInProgress) loadGoogleSyncStatus().catch(() => {});
+        });
         if (typeof BroadcastChannel === 'function') {
             const checked = new BroadcastChannel('timewhere-chrome-sync-history');
             checked.onmessage = () => {
@@ -456,6 +460,17 @@ function getGoogleSyncFailureReason(error = {}) {
 function getGoogleSyncFailureMessage(error = {}) {
     const message = String(error.message || '');
     const reason = getGoogleSyncFailureReason(error);
+    if (!isDesktopElectronPlatform()) {
+        if (reason === 'google_profile_sign_in_required') return '请先在当前 Chrome 个人资料登录原 Google 账户。';
+        if (reason === 'google_reconnect_required' || error.last_http_status === 401) return '请重新连接原 Google 账户。';
+        if (reason === 'cloud_changed_during_sync') return '云端文件已变化，正在等待重新核对。';
+        if (reason === 'account_mismatch') return '当前 Chrome 账户与原同步账户不同，已暂停同步。';
+        if (reason === 'google_identity_unavailable' || /failed to fetch/i.test(message)) return '网络或 Google 服务暂不可用，将自动重试。';
+        if (reason === 'google_write_unconfirmed') return '尚未确认云端写入，已保留本地更改，将重新核对。';
+        if (reason === 'google_local_changed') return '本地出现新修改，等待下一轮同步。';
+        if (reason === 'google_write_auth_retry') return '正在恢复 Google 连接，稍后将重新核对云端。';
+        if (reason === 'google_sync_file_ambiguous') return '存在多份同步文件，已停止写入。';
+    }
     if (reason === 'desktop_token_storage_unavailable' || /token storage encryption is unavailable/i.test(message)) {
         return 'Windows 当前无法使用安全凭据存储保存 Google 授权。请确认 Windows Hello/系统凭据服务可用后重试。';
     }
@@ -590,7 +605,8 @@ function formatGoogleSyncAccountLabel(info = {}) {
 
 function renderGoogleSyncAccountChip(accountEl, info = {}) {
     if (!accountEl) return;
-    const label = formatGoogleSyncAccountLabel(info);
+    const label = isDesktopElectronPlatform() ? formatGoogleSyncAccountLabel(info)
+        : (info.email || info.name || 'Google 账户');
     accountEl.textContent = '';
     accountEl.title = label;
     const avatar = document.createElement('span');
@@ -623,7 +639,9 @@ async function updateGoogleSyncAccountDisplay(state = null) {
     const switchBtn = document.getElementById('switchGoogleSyncAccountBtn');
     const disconnectBtn = document.getElementById('disconnectGoogleSyncBtn');
     const revokeBtn = document.getElementById('revokeGoogleSyncBtn');
-    const connected = isGoogleSyncConnectedState(state);
+    const connected = isGoogleSyncConnectedState(state) &&
+        (isDesktopElectronPlatform() || !TimeWhereGoogleSync.isChromeDisconnected(state));
+    const reconnect = !isDesktopElectronPlatform() && state?.status === 'failed';
     const accountInfo = connected ? await getGoogleSyncAccountDisplayInfo() : null;
     if (accountEl) {
         accountEl.hidden = !connected;
@@ -635,11 +653,11 @@ async function updateGoogleSyncAccountDisplay(state = null) {
         }
     }
     if (connectBtn) {
-        connectBtn.hidden = connected;
-        connectBtn.textContent = '连接 Google 账户同步';
+        connectBtn.hidden = connected && !reconnect;
+        connectBtn.textContent = reconnect ? '重新连接 Google 账户' : '连接 Google 账户同步';
     }
     if (switchBtn) {
-        switchBtn.hidden = !connected;
+        switchBtn.hidden = !connected || !isDesktopElectronPlatform();
         switchBtn.textContent = '切换账户';
     }
     if (disconnectBtn) {
@@ -664,7 +682,12 @@ async function updateGoogleSyncServiceDisplay() {
     const el = document.getElementById('googleSyncAutoStatus');
     if (!el) return;
     if (!isDesktopElectronPlatform() || typeof globalThis.TimeWherePlatform?.sync?.getStatus !== 'function') {
-        el.textContent = '自动同步：修改后 3 秒，前台每 30 秒，后台每 3 分钟';
+        const state = await TimeWhereGoogleSync.getGoogleSyncState(TimeWhereDB);
+        const label = !state || TimeWhereGoogleSync.isChromeDisconnected(state) ? '未连接'
+            : state.status === 'failed' ? (state.retryable ? '等待重试' : '连接或同步异常')
+            : state.status === 'syncing' ? '同步中' : state.status === 'pending_retry' ? '等待重试'
+            : state.status === 'conflict' ? '等待自动合并' : '修改后 3 秒，前台每 30 秒，后台每 3 分钟';
+        el.textContent = '自动同步：' + label;
         return;
     }
     try {
@@ -936,6 +959,8 @@ async function loadGoogleSyncStatus() {
     if (state?.status === 'connected') {
         setGoogleSyncStatus('● 已连接', 'connected');
         updateGoogleSyncConflictButton(0);
+    } else if (state?.status === 'conflict' && !isDesktopElectronPlatform()) {
+        setGoogleSyncStatus('● 等待自动合并', 'retry');
     } else if (state?.status === 'conflict') {
         setGoogleSyncStatus(`● 有冲突待处理${state.conflict_count ? `（${state.conflict_count}）` : ''}`, 'conflict');
         await syncAndShowGoogleSyncConflicts(state.conflict_count || 0, { fallbackSync: true });
@@ -944,7 +969,7 @@ async function loadGoogleSyncStatus() {
         setGoogleSyncStatus(message ? `● 同步失败：${message}` : '● 同步失败', 'failed');
         updateGoogleSyncConflictButton(0);
     } else if (state?.status === 'pending_retry') {
-        setGoogleSyncStatus('● 等待重试', 'retry');
+        setGoogleSyncStatus(state.reason === 'google_cloud_missing' ? '● 部分数据等待自动核对' : '● 等待重试', 'retry');
         updateGoogleSyncConflictButton(0);
     } else if (state?.status === 'syncing') {
         setGoogleSyncStatus('● 同步中', 'syncing');
@@ -985,9 +1010,15 @@ async function confirmDesktopGoogleAccountSwitch(result = {}) {
     return { status: 'profile_switched', profile: switchResult.profile };
 }
 
-async function connectGoogleSyncAccount(options = {}) {
-    const { api, authAdapter } = createGoogleSyncRuntime();
-    const result = await authAdapter.connect({ force_account_selection: options.force_account_selection === true });
+function connectGoogleSyncAccount(options = {}) {
+    return getGoogleSyncApi().withChromeSyncLock(() => connectGoogleSyncLocked(options));
+}
+
+async function connectGoogleSyncLocked(options) {
+    const { api, authAdapter, driveClient } = createGoogleSyncRuntime();
+    const owner = isDesktopElectronPlatform() ? null : await api.checkChromeAccount(TimeWhereDB, authAdapter);
+    const result = await authAdapter.connect({ force_account_selection: options.force_account_selection === true,
+        ...(owner ? { accountId: owner.account_key } : {}) });
     if (result.status === 'not_configured') {
         await api.saveGoogleSyncState(TimeWhereDB, {
             status: 'not_configured',
@@ -998,17 +1029,20 @@ async function connectGoogleSyncAccount(options = {}) {
     if (result.status === 'account_mismatch') {
         return await confirmDesktopGoogleAccountSwitch(result);
     }
-    const accountInfo = await authAdapter.getAccountInfo?.();
+    const accountInfo = isDesktopElectronPlatform() ? await authAdapter.getAccountInfo?.()
+        : await api.checkChromeAccount(TimeWhereDB, authAdapter);
+    if (!isDesktopElectronPlatform()) {
+        if (accountInfo.account_key !== owner.account_key) throw Object.assign(new Error('account_mismatch'), { code: 'account_mismatch' });
+        const file = await driveClient.findJsonFile(api.SYNC_FILE_NAME);
+        if (file?.status === 'not_configured') return file;
+    }
     if (accountInfo?.account_key) {
         await TimeWhereDB.setSetting('google_sync_account_key', accountInfo.account_key);
     }
     await TimeWhereDB.setSetting('google_sync_account_name', accountInfo?.name || null);
     await TimeWhereDB.setSetting('google_sync_account_email', accountInfo?.email || null);
     await TimeWhereDB.setSetting('google_sync_account_picture', isSafeGoogleAccountPictureUrl(accountInfo?.picture) ? accountInfo.picture : null);
-    await api.saveGoogleSyncState(TimeWhereDB, {
-        status: 'connected',
-        connected_at: new Date().toISOString()
-    });
+    await api.saveGoogleSyncState(TimeWhereDB, { status: 'connected', connected_at: new Date().toISOString() });
     return { status: 'connected' };
 }
 
@@ -1065,6 +1099,7 @@ async function handleConnectGoogleSync() {
         const desktopSyncRequested = requestDesktopSyncAfterConnect('connect_success');
         if (!desktopSyncRequested) {
             setGoogleSyncStatus('● 已连接', 'connected');
+            globalThis.TimeWhereChromeSyncService?.requestRun({ reason: 'connect_success', force: true });
         }
         await loadGoogleSyncStatus();
         showToast(desktopSyncRequested ? 'Google 数据同步已连接，正在启动首次同步。' : 'Google 数据同步已连接', 'success');
@@ -1147,7 +1182,7 @@ async function handleGoogleSyncNow() {
     setGoogleSyncInProgress(true, '正在自动合并本地 / 云端数据…');
     try {
         const { api, driveClient } = createGoogleSyncRuntime();
-        const result = isDesktopElectronPlatform() && typeof globalThis.TimeWherePlatform?.sync?.requestRun === 'function'
+        const result = typeof globalThis.TimeWherePlatform?.sync?.requestRun === 'function'
             ? await globalThis.TimeWherePlatform.sync.requestRun({ reason: 'manual_sync', force: true })
             : await api.runAutoSync(TimeWhereDB, driveClient, { force: true });
         if (result?.status === 'queued') {
@@ -1160,13 +1195,18 @@ async function handleGoogleSyncNow() {
             showToast(`同步正在等待重试：${formatGoogleSyncDateTime(result.retry_after)}`, 'info');
             return;
         }
-        if (result?.status === 'paused' && result.reason === 'conflict') {
+        if (isDesktopElectronPlatform() && result?.status === 'paused' && result.reason === 'conflict') {
             await showStoredGoogleSyncConflicts({ fallbackSync: true, showHintOnEmpty: true });
             setGoogleSyncStatus(`● 有冲突待处理${result.conflict_count ? `（${result.conflict_count}）` : ''}`, 'conflict');
             return;
         }
         if (result?.status === 'failed') {
-            await markGoogleSyncFailed(result);
+            if (isDesktopElectronPlatform()) await markGoogleSyncFailed(result);
+            else await loadGoogleSyncStatus();
+            return;
+        }
+        if (['idle', 'pending_retry', 'stale_cloud_retry', 'not_ready'].includes(result?.status)) {
+            await loadGoogleSyncStatus();
             return;
         }
         if (result?.status === 'not_configured') {
@@ -1175,7 +1215,7 @@ async function handleGoogleSyncNow() {
             showToast('Google OAuth client ID 未配置；无法同步。', 'info');
             return;
         }
-        if (result.status === 'conflict') {
+        if (isDesktopElectronPlatform() && result.status === 'conflict') {
             const conflicts = result.conflicts || [];
             renderGoogleSyncConflicts(conflicts);
             setGoogleSyncStatus(`● 有冲突待处理（${conflicts.length}）`, 'conflict');
@@ -1229,15 +1269,20 @@ async function handleDisconnectGoogleSync() {
     setGoogleSyncInProgress(true, '正在断开本机 Google 同步…');
     try {
         const { api, authAdapter } = createGoogleSyncRuntime();
-        await authAdapter.disconnect();
-        await api.saveGoogleSyncState(TimeWhereDB, {
-            status: 'not_configured',
-            disconnected_at: new Date().toISOString()
+        await api.withChromeSyncLock(async () => {
+            await authAdapter.disconnect();
+            await api.saveGoogleSyncState(TimeWhereDB, {
+                status: 'not_configured',
+                disconnected_at: new Date().toISOString()
+            });
+            // Keep the local owner pin when reconnecting this Chrome profile.
+            if (isDesktopElectronPlatform()) await TimeWhereDB.setSetting('google_sync_account_key', null);
+            await TimeWhereDB.setSetting('google_sync_account_name', null);
+            if (isDesktopElectronPlatform() || await TimeWhereDB.getSetting('google_sync_account_key')) {
+                await TimeWhereDB.setSetting('google_sync_account_email', null);
+            }
+            await TimeWhereDB.setSetting('google_sync_account_picture', null);
         });
-        await TimeWhereDB.setSetting('google_sync_account_key', null);
-        await TimeWhereDB.setSetting('google_sync_account_name', null);
-        await TimeWhereDB.setSetting('google_sync_account_email', null);
-        await TimeWhereDB.setSetting('google_sync_account_picture', null);
         hideGoogleSyncPreview();
         setGoogleSyncStatus('○ 未连接', 'not_configured');
         await updateGoogleSyncAccountDisplay({ status: 'not_configured' });
@@ -1248,6 +1293,7 @@ async function handleDisconnectGoogleSync() {
         await markGoogleSyncFailed(error);
     } finally {
         setGoogleSyncInProgress(false);
+        await loadGoogleSyncStatus();
     }
 }
 

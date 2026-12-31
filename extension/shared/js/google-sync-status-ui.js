@@ -153,12 +153,17 @@
         const serviceState = input.serviceState || {};
         const accountInfo = input.accountInfo || {};
         const settings = input.settings || {};
-        const conflictCount = getConflictCount(syncState, input.conflicts, serviceState);
+        const autoMerge = global.TimeWherePlatform?.name === 'chrome-extension';
+        const conflictCount = autoMerge ? 0 : getConflictCount(syncState, input.conflicts, serviceState);
         const reason = syncState.reason || serviceState.last_reason || serviceState.pause_reason || '';
         const status = syncState.status || '';
         let state = 'disconnected';
 
-        if (reason === 'account_mismatch' || status === 'account_mismatch') {
+        if (status === 'not_configured' && syncState.disconnected_at) {
+            state = 'disconnected';
+        } else if (status === 'failed' && ['google_reconnect_required', 'google_profile_sign_in_required'].includes(reason)) {
+            state = 'failed';
+        } else if (reason === 'account_mismatch' || status === 'account_mismatch') {
             state = 'account_mismatch';
         } else if (serviceState.status === 'long_running') {
             state = 'long_running';
@@ -167,7 +172,7 @@
         } else if (serviceState.running || serviceState.status === 'syncing' || status === 'syncing') {
             state = 'syncing';
         } else if (conflictCount > 0 || serviceState.pause_reason === 'conflict' || status === 'conflict') {
-            state = 'conflict';
+            state = autoMerge ? 'retry' : 'conflict';
         } else if (status === 'pending_retry' || serviceState.status === 'backoff' || (status === 'failed' && syncState.retryable === true)) {
             state = 'retry';
         } else if (status === 'failed' || serviceState.status === 'failed') {
@@ -198,6 +203,10 @@
                 : config.detail;
         } else if (state === 'conflict') {
             detail = '有 ' + (conflictCount || 1) + ' 个冲突待处理。';
+        } else if (state === 'failed' && reason === 'google_profile_sign_in_required') {
+            detail = '请先在当前 Chrome 个人资料登录原 Google 账户。';
+        } else if (state === 'failed' && reason === 'google_reconnect_required') {
+            detail = '请在同步设置中重新连接原 Google 账户。' + (conflictCount ? '已有冲突仍保留。' : '');
         } else if (state === 'failed' && safeFailure) {
             detail = '同步失败：' + safeFailure;
         } else if (state === 'retry' && serviceState.retry_after) {

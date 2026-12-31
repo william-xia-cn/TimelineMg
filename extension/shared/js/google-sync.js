@@ -16,8 +16,11 @@
     const SNAPSHOT_FILE_NAME = 'timewhere-snapshot-v1.json';
     const MANIFEST_FILE_NAME = 'timewhere-sync-manifest.json';
     const SYNC_FILE_NAME = 'timewhere-sync-v1.json';
+    // Only the isolated unpacked package substitutes a lab id at build time.
+    const ISOLATED_SYNC_ID = '';
     const GOOGLE_SYNC_STATE_KEY = 'google_sync_state';
     const GOOGLE_SYNC_META_KEY = 'google_sync_meta';
+    const CHROME_RECOVERY_KEY = 'google_sync_recovery';
     const GOOGLE_SYNC_TOMBSTONES_KEY = 'google_sync_tombstones';
     const GOOGLE_SYNC_DEVICE_ID_KEY = 'google_sync_device_id';
     const GOOGLE_SYNC_CONFLICTS_KEY = 'google_sync_conflicts';
@@ -77,6 +80,7 @@
         'raw_import_file',
         'raw_import_files',
         GOOGLE_SYNC_META_KEY,
+        CHROME_RECOVERY_KEY,
         GOOGLE_SYNC_TOMBSTONES_KEY,
         GOOGLE_SYNC_DEVICE_ID_KEY,
         GOOGLE_SYNC_CONFLICTS_KEY,
@@ -451,7 +455,33 @@
         await setSettingValue(db, GOOGLE_SYNC_TOMBSTONES_KEY, tombstones && typeof tombstones === 'object' ? tombstones : {});
     }
 
-    async function markEntityDirty(db, table, id, record, options = {}) {
+    function isChromeSync() {
+        return global.TimeWherePlatform?.name === 'chrome-extension';
+    }
+
+    function isChromeDisconnected(state) {
+        // Older clients retained the previous disconnect timestamp after reconnecting.
+        return state?.status === 'not_configured' || Boolean(state?.disconnected_at &&
+            !(Date.parse(state.connected_at) > Date.parse(state.disconnected_at)));
+    }
+
+    // The lock spans the final DB status update too. Never hold a Dexie transaction over network I/O.
+    function withChromeSyncLock(job) {
+        if (!isChromeSync() || (!global.document && !global.chrome?.runtime?.id)) return job(runAutoSync);
+        if (!global.navigator?.locks?.request) return Promise.reject(syncFailure('google_sync_lock_unavailable'));
+        return global.navigator.locks.request('timewhere-google-sync-v1', () => job(runAutoSync));
+    }
+
+    function localTransaction(db, job, tables = []) {
+        return isChromeSync() && db.db?.transaction
+            ? db.db.transaction('rw', ['settings', ...tables], async () => await job()) : job();
+    }
+
+    function markEntityDirty(db, table, id, record, options = {}) {
+        return localTransaction(db, () => updateDirtyMeta(db, table, id, record, options));
+    }
+
+    async function updateDirtyMeta(db, table, id, record, options) {
         if (!table || id == null || options.skipGoogleSync) return null;
         const key = syncEntityKey(table, id);
         const meta = await readSyncMeta(db);
@@ -519,7 +549,11 @@
         return meta[key];
     }
 
-    async function markEntityDeleted(db, table, id, record, options = {}) {
+    function markEntityDeleted(db, table, id, record, options = {}) {
+        return localTransaction(db, () => updateDeletionMeta(db, table, id, record, options));
+    }
+
+    async function updateDeletionMeta(db, table, id, record, options) {
         if (!table || id == null || options.skipGoogleSync) return null;
         const key = syncEntityKey(table, id);
         const deviceId = options.device_id || await getOrCreateDeviceId(db);
@@ -749,13 +783,23 @@
         return chromeRef?.runtime?.lastError?.message || null;
     }
 
-    function requestChromeToken(chromeRef, interactive) {
+    function syncFailure(code, retryable = false) {
+        return Object.assign(new Error(code), { code, retryable });
+    }
+
+    function chromeAuthFailure(error) {
+        const transient = /network|failed to fetch|connection|timeout|temporar|offline|service unavailable/i.test(error.message);
+        return syncFailure(transient ? 'google_identity_unavailable' : 'google_reconnect_required', transient);
+    }
+
+    function requestChromeToken(chromeRef, interactive, accountId) {
         return new Promise((resolve, reject) => {
             if (!chromeRef?.identity?.getAuthToken) {
                 resolve({ status: 'not_configured', reason: 'chrome_identity_unavailable' });
                 return;
             }
-            chromeRef.identity.getAuthToken({ interactive }, token => {
+            const details = accountId ? { interactive, account: { id: accountId } } : { interactive };
+            chromeRef.identity.getAuthToken(details, token => {
                 const err = chromeLastError(chromeRef);
                 if (err) {
                     reject(new Error(err));
@@ -767,26 +811,34 @@
                 }
                 resolve({ status: 'connected', token });
             });
-        });
+        }).catch(error => { throw chromeAuthFailure(error); });
     }
 
     function createChromeIdentityAuthAdapter(chromeRef = global.chrome) {
         return {
+            invalidateToken(token) {
+                return new Promise((resolve, reject) => {
+                    chromeRef.identity.removeCachedAuthToken({ token }, () => {
+                        if (chromeLastError(chromeRef)) reject(syncFailure('google_reconnect_required'));
+                        else resolve();
+                    });
+                });
+            },
             async getStatus() {
                 if (!chromeRef?.identity || !getOAuthClientId(chromeRef)) {
                     return { status: 'not_configured', reason: 'oauth_client_id_missing' };
                 }
                 return { status: 'configured' };
             },
-            async connect() {
+            async connect(options = {}) {
                 const status = await this.getStatus();
                 if (status.status === 'not_configured') return status;
-                return await requestChromeToken(chromeRef, true);
+                return await requestChromeToken(chromeRef, true, options.accountId);
             },
             async getToken(options = {}) {
                 const status = await this.getStatus();
                 if (status.status === 'not_configured') return status;
-                return await requestChromeToken(chromeRef, options.interactive === true);
+                return await requestChromeToken(chromeRef, options.interactive === true, options.accountId);
             },
             async getAccountInfo() {
                 if (!chromeRef?.identity?.getProfileUserInfo) {
@@ -799,7 +851,7 @@
                             resolve({ email: null, error: err });
                             return;
                         }
-                        resolve({ email: info?.email || null });
+                        resolve({ email: info?.email || null, account_key: info?.id || null });
                     });
                 });
             },
@@ -815,6 +867,14 @@
     }
 
     function createTimeWherePlatformAuthAdapter(platform = global.TimeWherePlatform) {
+        async function platformToken(options) {
+            try {
+                return await platform.auth.getGoogleToken(options);
+            } catch (error) {
+                if (platform.name === 'chrome-extension') throw chromeAuthFailure(error);
+                throw error;
+            }
+        }
         function makePlatformAuthError(result = {}) {
             const reason = result.reason || result.status || 'platform_auth_failed';
             const message = result.message || `Google platform authorization failed: ${reason}`;
@@ -831,6 +891,8 @@
         }
 
         return {
+            invalidateToken: platform?.name === 'chrome-extension'
+                ? token => platform.auth.invalidateGoogleToken(token) : undefined,
             async getStatus() {
                 if (!platform?.auth?.getGoogleToken) {
                     return { status: 'not_configured', reason: 'platform_auth_unavailable' };
@@ -843,8 +905,9 @@
             async connect(options = {}) {
                 const status = await this.getStatus();
                 if (status.status === 'not_configured') return status;
-                const result = await platform.auth.getGoogleToken({
+                const result = await platformToken({
                     interactive: true,
+                    ...(options.accountId ? { accountId: options.accountId } : {}),
                     force_account_selection: options.force_account_selection === true
                 });
                 if (result?.status === 'not_configured') return result;
@@ -857,7 +920,8 @@
             async getToken(options = {}) {
                 const status = await this.getStatus();
                 if (status.status === 'not_configured') return status;
-                const result = await platform.auth.getGoogleToken({ interactive: options.interactive === true });
+                const result = await platformToken({ interactive: options.interactive === true,
+                    ...(options.accountId ? { accountId: options.accountId } : {}) });
                 if (result?.status === 'not_configured') return result;
                 if (result?.status === 'account_mismatch') return result;
                 if (result?.status === 'not_authorized') return result;
@@ -869,7 +933,7 @@
                 if (typeof platform?.auth?.getAccountInfo !== 'function') return { email: null };
                 const info = await platform.auth.getAccountInfo();
                 return {
-                    account_key: info?.account_key || null,
+                    account_key: info?.account_key || (platform.name === 'chrome-extension' ? info?.id : null) || null,
                     name: info?.name || null,
                     email: info?.email || null,
                     picture: info?.picture || null,
@@ -954,7 +1018,109 @@
         return error;
     }
 
-    function createDriveAppDataClient({ authAdapter, fetchImpl = global.fetch, request_timeout_ms = DEFAULT_DRIVE_REQUEST_TIMEOUT_MS } = {}) {
+    async function checkChromeAccount(db, authAdapter) {
+        const info = await authAdapter.getAccountInfo();
+        const key = await db.getSetting(GOOGLE_SYNC_ACCOUNT_KEY_KEY);
+        const email = await db.getSetting(GOOGLE_SYNC_ACCOUNT_EMAIL_KEY);
+        if (!info?.account_key) throw syncFailure('google_profile_sign_in_required');
+        if (key ? info.account_key !== key : email && email.toLowerCase() !== info.email?.toLowerCase()) {
+            throw syncFailure('account_mismatch');
+        }
+        return info;
+    }
+
+    // This store is deliberately outside the business DB and its backups.
+    // Concurrent setup uses add, so an existing private key is never replaced.
+    async function syncDeviceKey(create = false) {
+        const db = await new Promise((resolve, reject) => {
+            const open = global.indexedDB.open('timewhere-sync-device-v1', 1);
+            open.onupgradeneeded = () => open.result.createObjectStore('devices');
+            open.onsuccess = () => resolve(open.result);
+            open.onerror = () => reject(syncFailure('sync_device_unavailable'));
+        });
+        try {
+            const key = create && await global.crypto.subtle.generateKey(
+                { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+            return await new Promise((resolve, reject) => {
+                const tx = db.transaction('devices', create ? 'readwrite' : 'readonly');
+                const store = tx.objectStore('devices');
+                const read = store.get('current');
+                read.onsuccess = () => { if (key && !read.result) store.add(key, 'current'); };
+                tx.oncomplete = () => read.result || key ? resolve(read.result || key) : reject(syncFailure('sync_device_not_paired'));
+                tx.onabort = () => reject(syncFailure('sync_device_unavailable'));
+            });
+        } finally { db.close(); }
+    }
+
+    function base64url(bytes) {
+        return global.btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    async function prepareSyncDevice() {
+        const pin = global.TimeWherePlatform?.syncGateway;
+        if (!pin || global.location.origin !== 'chrome-extension://' + pin.extension) throw syncFailure('sync_gateway_required');
+        const pair = await syncDeviceKey(true);
+        const device = await withChromeSyncLock(() => getOrCreateDeviceId(global.TimeWhereDB));
+        return { extension: pin.extension, device, publicKey: base64url(await global.crypto.subtle.exportKey('spki', pair.publicKey)) };
+    }
+
+    async function submitSyncDelta(gateway, fetchImpl, timeout, file, owner, doc, context, challenge) {
+        const { plan, base, device } = context || {};
+        const origin = 'chrome-extension://' + gateway.extension;
+        if (!file || !owner || !plan || !base || !device || global.location.origin !== origin) {
+            throw syncFailure('sync_gateway_binding_required');
+        }
+        const encode = text => new TextEncoder().encode(text);
+        const subtle = global.crypto.subtle;
+        const hash = async value => base64url(await subtle.digest('SHA-256', typeof value === 'string' ? encode(value) : value));
+        const enroll = ISOLATED_SYNC_ID && typeof challenge === 'string' && /^[\w-]{43}$/.test(challenge);
+        const pair = await syncDeviceKey(!!enroll);
+        const publicBytes = await subtle.exportKey('spki', pair.publicKey);
+        const key = await hash(publicBytes);
+        const delta = JSON.parse(JSON.stringify({
+            base: await hash(stableJson(base)), owner: await hash(owner), file: await hash(file),
+            device, stamp: doc.cloud_updated_at, seen: doc.devices[device].last_seen_at,
+            put: plan.upload_keys.map(k => {
+                const { table, id, record, updated_at } = doc.entities[k];
+                return { table, id, record, updated_at };
+            }),
+            remove: plan.upload_tombstones.map(k => {
+                const { table, id, deleted_at, last_synced_hash } = doc.tombstones[k];
+                return { table, id, deleted_at, last_synced_hash: last_synced_hash ?? null };
+            })
+        }));
+        const time = Date.now();
+        const message = JSON.stringify(['timewhere-sync-1', gateway.origin, origin, key, time, await hash(stableJson(delta))]);
+        const signature = base64url(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, encode(message)));
+        const payload = { key, time, signature, delta };
+        if (enroll) {
+            const secret = await subtle.importKey('raw', encode(challenge), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+            const proof = await subtle.sign('HMAC', secret, encode(JSON.stringify([ISOLATED_SYNC_ID, key, signature])));
+            payload.pairing = { publicKey: base64url(publicBytes), proof: base64url(proof) };
+        }
+        let result;
+        try {
+            // No Google bearer token, cookies or redirects on this channel.
+            const response = await fetchImpl(gateway.origin + '/sync/v1/commit', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', redirect: 'error',
+                signal: AbortSignal.timeout(timeout), body: JSON.stringify(payload)
+            });
+            result = await response.json();
+            if (response.ok && result.status === 'verified') return result;
+        } catch { throw syncFailure('google_write_unconfirmed', true); }
+        if (result?.reason === 'snapshot_conflict') throw syncFailure('cloud_changed_during_sync', true);
+        if (result?.reason === 'write_busy') throw syncFailure('sync_gateway_not_sent', true);
+        if (['access_denied', 'invalid_origin', 'invalid_delta'].includes(result?.reason)) throw syncFailure('sync_gateway_rejected');
+        throw syncFailure('sync_gateway_busy', true);
+    }
+
+    function createDriveAppDataClient({ authAdapter, fetchImpl = global.fetch, request_timeout_ms = DEFAULT_DRIVE_REQUEST_TIMEOUT_MS,
+        accountDb = isChromeSync() ? global.TimeWhereDB : null } = {}) {
+        const gateway = isChromeSync() && global.TimeWherePlatform.syncGateway;
+        if (ISOLATED_SYNC_ID && (!/^[a-f0-9]{32}$/.test(ISOLATED_SYNC_ID) ||
+            gateway?.origin !== 'https://timewhere-sync-041-541406150907.asia-east1.run.app')) {
+            throw syncFailure('sync_gateway_required');
+        }
         if (!authAdapter) throw new Error('authAdapter is required');
         if (!fetchImpl) throw new Error('fetch implementation is required');
 
@@ -971,8 +1137,20 @@
             return error;
         }
 
+        let activeOwner = null;
         async function getAuthHeader() {
-            const auth = await authAdapter.getToken({ interactive: false });
+            const owner = accountDb && authAdapter.invalidateToken ? await checkChromeAccount(accountDb, authAdapter) : null;
+            if (owner) {
+                if (activeOwner && owner.account_key !== activeOwner) throw syncFailure('account_mismatch');
+                activeOwner = owner.account_key;
+            }
+            const tokenRequest = authAdapter.getToken({ interactive: false, ...(owner ? { accountId: owner.account_key } : {}) });
+            let timer;
+            const auth = !authAdapter.invalidateToken ? await tokenRequest : await Promise.race([
+                tokenRequest, new Promise((_, reject) => {
+                    timer = global.setTimeout(() => reject(syncFailure('google_identity_unavailable', true)), 15000);
+                })
+            ]).finally(() => global.clearTimeout(timer));
             if (auth.status === 'not_configured') return auth;
             if (auth.status === 'not_authorized' || auth.status === 'failed' || auth.status === 'account_mismatch') {
                 throw makeAuthUnavailableError(auth);
@@ -981,7 +1159,7 @@
             return { Authorization: `Bearer ${auth.token}` };
         }
 
-        async function authorizedFetch(url, options = {}) {
+        async function authorizedFetch(url, options = {}, refreshed = false) {
             const authHeader = await getAuthHeader();
             if (authHeader.status === 'not_configured') return authHeader;
             const timeoutMs = Number(options.request_timeout_ms ?? request_timeout_ms ?? 0);
@@ -1000,34 +1178,62 @@
                 fetchOptions.signal = controller.signal;
                 timeoutId = global.setTimeout(() => controller.abort(), timeoutMs);
             }
-            let response;
             try {
-                response = await fetchImpl(url, fetchOptions);
+                const response = await fetchImpl(url, fetchOptions);
+                if (response.status !== 401 || !authAdapter.invalidateToken) return await parseJsonResponse(response);
+                await authAdapter.invalidateToken(authHeader.Authorization.slice(7));
+                if (refreshed) throw syncFailure('google_reconnect_required');
             } catch (error) {
                 if (controller?.signal?.aborted || error?.name === 'AbortError') {
                     throw makeDriveTimeoutError(timeoutMs);
                 }
+                if (error instanceof TypeError && /failed to fetch|network/i.test(error.message)) error.retryable = true;
                 throw error;
             } finally {
                 if (timeoutId) global.clearTimeout(timeoutId);
             }
-            return await parseJsonResponse(response);
+            // Never resend an old file body. A rejected write must start with a fresh merge.
+            if (options.method && options.method !== 'GET') throw syncFailure('google_write_auth_retry', true);
+            return authorizedFetch(url, options, true);
         }
 
         async function findJsonFile(name) {
+            if (ISOLATED_SYNC_ID) {
+                if (name !== SYNC_FILE_NAME) throw syncFailure('isolated_sync_only');
+                const isolatedName = 'timewhere-041-isolated-' + ISOLATED_SYNC_ID + '.json';
+                const result = await authorizedFetch(driveRequestUrl('files', {
+                    spaces: 'appDataFolder', fields: 'nextPageToken,files(id,name,modifiedTime,version,appProperties)',
+                    q: "name='" + isolatedName + "' and 'appDataFolder' in parents and trashed=false"
+                }));
+                const file = result?.files?.[0];
+                if (result?.nextPageToken || result?.files?.length !== 1 || file?.name !== isolatedName ||
+                    file?.appProperties?.tw041 !== ISOLATED_SYNC_ID || !file.id) throw syncFailure('isolated_file_missing', true);
+                return file;
+            }
             const escapedName = String(name).replace(/'/g, "\\'");
             const result = await authorizedFetch(driveRequestUrl('files', {
                 spaces: 'appDataFolder',
-                fields: 'files(id,name,modifiedTime)',
+                fields: isChromeSync() && name === SYNC_FILE_NAME ? 'files(id,name,modifiedTime,version)' : 'files(id,name,modifiedTime)',
                 q: `name='${escapedName}' and 'appDataFolder' in parents and trashed=false`
             }));
             if (result?.status === 'not_configured') return result;
+            if (isChromeSync() && result.files?.length > 1) throw syncFailure('google_sync_file_ambiguous');
             return (result.files || [])[0] || null;
         }
 
-        async function uploadJsonFile(name, json) {
+        let lastSyncFile;
+        async function uploadJsonFile(name, json, context) {
             const existing = await findJsonFile(name);
             if (existing?.status === 'not_configured') return existing;
+            if (isChromeSync() && name === SYNC_FILE_NAME && lastSyncFile !== undefined &&
+                (lastSyncFile?.id !== existing?.id || lastSyncFile?.modifiedTime !== existing?.modifiedTime ||
+                    lastSyncFile?.version !== existing?.version)) {
+                throw syncFailure('cloud_changed_during_sync', true);
+            }
+            if (gateway && name === SYNC_FILE_NAME) {
+                return submitSyncDelta(gateway, fetchImpl, request_timeout_ms, existing?.id, activeOwner, json, context,
+                    existing?.appProperties?.tw041Pair);
+            }
             const body = JSON.stringify(json, null, 2);
             if (existing?.id) {
                 return await authorizedFetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.id)}?uploadType=media&fields=id,name,modifiedTime`, {
@@ -1060,11 +1266,15 @@
         async function downloadJsonFile(name) {
             const existing = await findJsonFile(name);
             if (existing?.status === 'not_configured') return existing;
+            if (isChromeSync() && name === SYNC_FILE_NAME) lastSyncFile = existing;
             if (!existing?.id) return null;
-            return await authorizedFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existing.id)}?alt=media`);
+            const data = await authorizedFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existing.id)}?alt=media`);
+            if (ISOLATED_SYNC_ID && data?.lab !== ISOLATED_SYNC_ID) throw syncFailure('isolated_file_mismatch');
+            return data;
         }
 
         return {
+            coordinated: !!gateway,
             findJsonFile,
             uploadJsonFile,
             downloadJsonFile
@@ -1081,6 +1291,9 @@
         const existing = (await getGoogleSyncState(db)) || {};
         const next = {
             ...existing,
+            ...(isChromeSync() && patch.status === 'connected'
+                ? { last_error: null, reason: null, retryable: false, deferred_count: 0, last_http_status: null, last_google_reason: null,
+                    last_google_status: null, last_google_message: null, disconnected_at: null } : {}),
             ...patch,
             updated_at: nowISO()
         };
@@ -1276,7 +1489,8 @@
             record: cleanRecord,
             hash,
             updated_at: record?.updated_at || syncMeta.updated_at || nowISO(),
-            dirty: syncMeta.dirty !== false,
+            dirty: syncMeta.dirty !== false || (isChromeSync() && !!syncMeta.last_synced_hash &&
+                hash !== syncMeta.last_synced_hash),
             last_synced_hash: syncMeta.last_synced_hash || null,
             source_device_id: syncMeta.source_device_id || deviceId || null
         };
@@ -1403,8 +1617,168 @@
         });
     }
 
-    function planSyncMerge(localDoc, cloudDoc) {
+    // Coupled fields must describe the same business action after a merge.
+    const TASK_FIELD_GROUPS = [
+        ['progress', 'status', 'completed_at', 'checklist'],
+        ['plan_id', 'bucket_id', 'subject', 'subject_in_matrixview'],
+        ['due_date', 'deadline'], ['start_date', 'arranged_date']
+    ];
+
+    function mergeChromeFields(local, cloud, base) {
+        const left = local.record, right = cloud.record;
+        const merged = clone(right);
+        const groups = local.table === 'tasks' ? TASK_FIELD_GROUPS.slice() : [];
+        const grouped = new Set(groups.flat());
+        const fields = new Set([...Object.keys(left), ...Object.keys(right), ...Object.keys(base)]);
+        for (const field of fields) {
+            if (!grouped.has(field) && field !== 'updated_at') groups.push([field]);
+        }
+        const differs = (a, b, keys) => keys.some(k => stableJson(a[k]) !== stableJson(b[k]));
+        let displaced = false;
+        for (const keys of groups) {
+            if (!differs(left, right, keys) || !differs(left, base, keys)) continue;
+            // v1 has no trustworthy per-field clocks. A row timestamp cannot break a field tie.
+            if (differs(right, base, keys)) {
+                displaced = true;
+                continue;
+            }
+            for (const k of keys) {
+                if (Object.hasOwn(left, k)) Object.defineProperty(merged, k, {
+                    value: clone(left[k]), enumerable: true, writable: true, configurable: true
+                });
+                else delete merged[k];
+            }
+        }
+        if (merged.start_date && merged.due_date && merged.start_date > merged.due_date &&
+            local.table === 'tasks') {
+            // Never manufacture an inverted window from individually valid edits.
+            for (const k of ['start_date', 'arranged_date', 'due_date', 'deadline']) {
+                if (Object.hasOwn(right, k)) merged[k] = right[k];
+                else delete merged[k];
+            }
+            displaced = true;
+        }
+        if (stableJson(merged) !== stableJson(right) && Date.parse(left.updated_at) > (Date.parse(right.updated_at) || 0)) {
+            merged.updated_at = left.updated_at;
+        }
+        return { merged, displaced };
+    }
+
+    // v1 writers carry other devices' entries forward. A document still carrying
+    // our exact pre-upload marker branched before our confirmed task edit.
+    function concurrentTaskBase(meta, localDoc, cloudDoc) {
+        const branch = meta?.upload_ancestor;
+        if (!branch || branch.device !== localDoc.device_id || cloudDoc?.manifest?.force ||
+            !cloudDoc?.devices || branch.after === branch.before) return null;
+        const seen = cloudDoc.devices[branch.device]?.last_seen_at ?? null;
+        return seen === branch.before ? branch.record : null;
+    }
+
+    function planChromeMerge(localDoc, cloudDoc, meta) {
+        const local = localDoc.entities, cloud = cloudDoc?.entities || {};
+        const deleted = localDoc.tombstones, remoteDeleted = cloudDoc?.tombstones || {};
+        const plan = { base_cloud_updated_at: cloudDoc?.cloud_updated_at || null, apply_local: [], upload_keys: [],
+            upload_tombstones: [], conflicts: [], changes: [], recovery: [], deferred: [], acknowledge: [] };
+        const keys = new Set([...Object.keys(local), ...Object.keys(cloud), ...Object.keys(deleted), ...Object.keys(remoteDeleted)]);
+        const hold = new Set();
+        for (const key of keys) {
+            const left = local[key], right = cloud[key], tomb = remoteDeleted[key];
+            const { table, id } = splitEntityKey(key);
+            if (!SNAPSHOT_TABLES.includes(table) && !(table === 'settings' && SELECTED_SETTING_KEYS.includes(id))) {
+                keys.delete(key);
+                continue;
+            }
+            if ((Object.hasOwn(cloud, key) && !right) || (Object.hasOwn(remoteDeleted, key) && !tomb) ||
+                (right && (right.table !== table || right.key !== key || recordKey(table, right.record) !== id ||
+                String(right.id) !== id || hashValue(right.record) !== right.hash)) ||
+                (tomb && (tomb.table !== table || String(tomb.id) !== id || !Number.isFinite(Date.parse(tomb.deleted_at)))) ||
+                (tomb && right) || (left && deleted[key]) ||
+                (left?.last_synced_hash && !right && !tomb)) {
+                hold.add(key);
+            }
+        }
+        for (const key of keys) {
+            const left = local[key], right = cloud[key], tomb = remoteDeleted[key], removal = deleted[key];
+            const { table, id } = splitEntityKey(key);
+            const recover = (entity, reason) => plan.recovery.push({ key, record: entity.record, reason });
+            const apply = (action, extra) => plan.apply_local.push({ key, table, id: left?.record.id ?? id, action, ...extra });
+            if (!tomb && !removal) {
+                for (const record of [left?.record, right?.record]) {
+                    for (const [parent, ref] of [['plans', record?.plan_id], ['buckets', record?.bucket_id]]) {
+                        const parentKey = parent + ':' + ref;
+                        if (ref != null && (hold.has(parentKey) || deleted[parentKey] || remoteDeleted[parentKey])) hold.add(key);
+                    }
+                }
+            }
+            if (hold.has(key)) {
+                plan.deferred.push(key);
+                continue;
+            }
+            if (tomb) {
+                if (left?.dirty && left.hash !== tomb.last_synced_hash) recover(left, 'remote_delete');
+                const { last_synced_at: ack, ...marker } = removal || {};
+                const { last_synced_at: remoteAck, ...remoteMarker } = tomb;
+                if (left || !removal || stableJson(marker) !== stableJson(remoteMarker)) {
+                    apply('delete_local', { tombstone: tomb });
+                }
+                continue;
+            }
+            if (removal) {
+                if (right && right.hash !== removal.last_synced_hash) recover(right, 'local_delete');
+                plan.upload_tombstones.push(key);
+                continue;
+            }
+            if (!right) {
+                if (left) plan.upload_keys.push(key);
+                continue;
+            }
+            if (!left) {
+                apply('put_local', { entity: right });
+                continue;
+            }
+            const base = meta[key]?.base_record;
+            if (stableJson(left.record) === stableJson(right.record)) {
+                if (left.dirty || !base || left.last_synced_hash !== right.hash) plan.acknowledge.push(key);
+                continue;
+            }
+            const { updated_at: localTime, ...localData } = left.record;
+            const { updated_at: cloudTime, ...cloudData } = right.record;
+            if (stableJson(localData) === stableJson(cloudData)) {
+                apply('put_local', { entity: right });
+                continue;
+            }
+            const seen = cloudDoc.devices?.[localDoc.device_id]?.last_seen_at;
+            const arrived = table === 'tasks' && !cloudDoc.manifest?.force && meta[key]?.pending_uploads?.find(
+                entry => entry.device === localDoc.device_id && entry.seen === seen);
+            if (!arrived && right.hash === left.last_synced_hash && (!base || stableJson(base) === stableJson(right.record))) {
+                plan.upload_keys.push(key);
+                continue;
+            }
+            const ancestor = arrived?.record || (table === 'tasks' && concurrentTaskBase(meta[key], localDoc, cloudDoc));
+            if (!ancestor && (!left.dirty || left.hash === left.last_synced_hash)) {
+                apply('put_local', { entity: right });
+                continue;
+            }
+            // Without a common ancestor, never guess that a missing field was an intentional edit.
+            const common = ancestor || (base && hashValue(base) === left.last_synced_hash ? base : null);
+            const { merged, displaced } = common
+                ? mergeChromeFields(left, right, common) : { merged: right.record, displaced: true };
+            if (displaced) recover(left, base ? 'concurrent_edit' : 'legacy_no_base');
+            const dirty = stableJson(merged) !== stableJson(right.record);
+            apply('put_local', { entity: right, merged: dirty ? merged : null });
+            if (dirty) plan.upload_keys.push(key);
+        }
+        plan.status = plan.deferred.length ? 'pending_retry' :
+            plan.apply_local.length || plan.upload_keys.length || plan.upload_tombstones.length ? 'changes' : 'up_to_date';
+        return plan;
+    }
+
+    function planSyncMerge(localDoc, cloudDoc, meta = {}) {
         validateSyncDocument(localDoc);
+        if (isChromeSync()) {
+            if (cloudDoc) validateSyncDocument(cloudDoc);
+            return planChromeMerge(localDoc, cloudDoc, meta);
+        }
         if (!cloudDoc) {
             return {
                 status: 'upload_required',
@@ -1543,6 +1917,15 @@
         next.version = 1;
         next.app = 'TimeWhere';
         next.devices = { ...(next.devices || {}), ...(localDoc.devices || {}) };
+        if (isChromeSync() && localDoc.device_id && next.devices[localDoc.device_id]) {
+            const previous = cloudDoc?.devices?.[localDoc.device_id]?.last_seen_at;
+            const marker = next.devices[localDoc.device_id];
+            // Multiple commits can share the same clock tick. Do not reuse a marker.
+            if (previous && Date.parse(marker.last_seen_at) <= Date.parse(previous) &&
+                Date.parse(previous) < 8640000000000000) {
+                next.devices[localDoc.device_id] = { ...marker, last_seen_at: new Date(Date.parse(previous) + 1).toISOString() };
+            }
+        }
         next.entities = next.entities || {};
         next.tombstones = next.tombstones || {};
 
@@ -1620,8 +2003,91 @@
             source_device_id: entity.source_device_id || null
         };
         if (hasDerivedFields(derivedFields)) next.derived_fields = derivedFields;
+        if (isChromeSync()) next.base_record = clone(entity.record);
         meta[entity.key] = next;
         await writeSyncMeta(db, meta);
+    }
+
+    async function retainChromeVersions(db, entries) {
+        if (!entries.length) return;
+        const history = await getSettingValue(db, CHROME_RECOVERY_KEY, []);
+        const recent = Array.isArray(history) ? history.slice() : [];
+        for (const entry of entries) {
+            if (!entry.record || entry.key === 'settings:managebac_ics_config') continue;
+            if (!recent.some(item => item.key === entry.key && stableJson(item.record) === stableJson(entry.record))) {
+                recent.push({ ...clone(entry), saved_at: nowISO() });
+            }
+        }
+        await setSettingValue(db, CHROME_RECOVERY_KEY, recent.slice(-100));
+    }
+
+    // Apply one snapshot in a short local transaction. Save the observed cloud version
+    // as the ancestor even if the merged local value still has to be uploaded.
+    async function applyChromePlan(db, plan, observed, cloudDoc) {
+        const saved = await getSettingValue(db, GOOGLE_SYNC_CONFLICTS_KEY, []);
+        const legacy = Array.isArray(saved) ? saved.filter(item => item?.key) : [];
+        if (!plan.apply_local.length && !plan.acknowledge.length && !plan.recovery.length && !legacy.length) return;
+        await localTransaction(db, async () => {
+            const fresh = await buildLocalSyncDocument(db);
+            const meta = await readSyncMeta(db);
+            const markers = fresh.tombstones;
+            const recovery = plan.recovery.slice();
+            for (const old of legacy) {
+                for (const side of ['local', 'cloud', 'local_tombstone', 'cloud_tombstone']) {
+                    const record = old[side]?.record || (side.endsWith('_tombstone') && old[side]);
+                    if (record) recovery.push({ key: old.key, record, reason: 'legacy_' + side });
+                }
+            }
+            await retainChromeVersions(db, recovery);
+            for (const key of plan.acknowledge) {
+                const entity = cloudDoc.entities[key];
+                if (stableJson(fresh.entities[key]?.record) !== stableJson(entity.record) || markers[key]) {
+                    throw syncFailure('google_local_changed', true);
+                }
+                meta[key] = { ...meta[key], table: entity.table, id: entity.id, dirty: false,
+                    hash: entity.hash, last_synced_hash: entity.hash, base_record: clone(entity.record),
+                    last_synced_at: nowISO(), source_device_id: entity.source_device_id };
+                delete meta[key].pending_uploads;
+            }
+            for (const { key, table, id, entity, merged, tombstone } of plan.apply_local) {
+                if (stableJson(fresh.entities[key]?.record) !== stableJson(observed.entities[key]?.record) ||
+                    stableJson(markers[key]) !== stableJson(observed.tombstones[key])) {
+                    throw syncFailure('google_local_changed', true);
+                }
+                if (tombstone) {
+                    if (fresh.entities[key]) {
+                        if (table === 'settings' && db.db?.settings) await db.db.settings.delete(id);
+                        else await deleteEntityFromLocal(db, table, id, { skipMeta: true });
+                    }
+                    markers[key] = clone(tombstone);
+                    delete meta[key];
+                    continue;
+                }
+                const record = merged || entity.record;
+                const derived = normalizeDerivedFieldMap(meta[key]?.derived_fields);
+                for (const [field, entry] of Object.entries(derived)) {
+                    if (stableJson(record[field]) !== stableJson(entry.base_has_field === false ? undefined : entry.base_value)) {
+                        delete derived[field];
+                    }
+                }
+                if (table === 'settings') {
+                    if (db.db?.settings) await db.db.settings.put({ key: id, value: clone(record.value) });
+                    else await setSettingValue(db, id, clone(record.value));
+                } else {
+                    const target = getTableAdapter(db, table);
+                    const active = table === 'tasks' && hasDerivedFields(derived) ? await target.get(id) : null;
+                    await target.put(active ? mergeRecordWithActiveDerivedFields(table, record, active, { derived_fields: derived }) : clone(record));
+                }
+                meta[key] = { table, id: entity.id, dirty: !!merged, hash: hashValue(record), last_synced_hash: entity.hash,
+                    base_record: clone(entity.record), last_synced_at: nowISO(),
+                    source_device_id: merged ? fresh.device_id : entity.source_device_id };
+                if (hasDerivedFields(derived)) meta[key].derived_fields = derived;
+            }
+            await writeSyncMeta(db, meta);
+            await writeSyncTombstones(db, markers);
+            if (legacy.length) await setSettingValue(db, GOOGLE_SYNC_CONFLICTS_KEY, []);
+        }, SNAPSHOT_TABLES);
+        if (plan.apply_local.some(change => change.table === 'tasks')) notifyTasksApplied();
     }
 
     async function applyMergePlanToLocal(db, mergePlan, cloudDoc) {
@@ -1660,7 +2126,131 @@
         };
     }
 
-    async function markUploadedEntitiesClean(db, uploadDoc, mergePlan) {
+    function sameCloudBase(first, second) {
+        if (!first || !second) return first === second;
+        if (first.manifest?.migrated_from === SNAPSHOT_SCHEMA && second.manifest?.migrated_from === SNAPSHOT_SCHEMA) {
+            // Converted snapshots have synthetic timestamps on each read.
+            const records = doc => Object.fromEntries(Object.entries(doc.entities).map(([key, entity]) => [key, entity.record]));
+            return stableJson(records(first)) === stableJson(records(second)) &&
+                stableJson(first.tombstones) === stableJson(second.tombstones);
+        }
+        return stableJson(first) === stableJson(second);
+    }
+
+    // Keep the attempted task as a potential ancestor, not a receipt. If the
+    // page exits during upload, a later device marker can prove which edit
+    // arrived, even after another device has changed an independent field.
+    async function rememberTaskUpload(db, doc, plan, device) {
+        const keys = plan.upload_keys.filter(key => doc.entities[key].table === 'tasks');
+        if (!keys.length) return;
+        await localTransaction(db, async () => {
+            const meta = await readSyncMeta(db);
+            const marker = doc.devices[device];
+            for (const key of keys) {
+                for (const entry of meta[key]?.pending_uploads || []) {
+                    if (entry.device === device && Date.parse(entry.seen) >= Date.parse(marker.last_seen_at)) {
+                        marker.last_seen_at = new Date(Date.parse(entry.seen) + 1).toISOString();
+                    }
+                }
+            }
+            for (const key of keys) {
+                const item = meta[key] ||= {};
+                const previous = item.pending_uploads || [];
+                item.pending_uploads = [...previous.slice(-8),
+                    { device, seen: marker.last_seen_at, record: clone(doc.entities[key].record) }];
+            }
+            await writeSyncMeta(db, meta);
+        });
+    }
+
+    async function discardUnsent(db, doc, plan, device) {
+        await localTransaction(db, async () => {
+            const meta = await readSyncMeta(db);
+            for (const key of plan.upload_keys) {
+                const item = meta[key];
+                if (!item?.pending_uploads) continue;
+                item.pending_uploads = item.pending_uploads.filter(entry =>
+                    entry.device !== device || entry.seen !== doc.devices[device].last_seen_at);
+                if (!item.pending_uploads.length) delete item.pending_uploads;
+            }
+            await writeSyncMeta(db, meta);
+        });
+    }
+
+    async function confirmChromeUpload(drive, uploadDoc, plan, base, device, db) {
+        let result;
+        try {
+            result = await drive.uploadJsonFile(SYNC_FILE_NAME, uploadDoc, { plan, base, device });
+            if (result?.status === 'not_configured') return result;
+        } catch (error) {
+            if (db && drive.coordinated && ['sync_gateway_not_sent', 'sync_gateway_rejected', 'cloud_changed_during_sync'].includes(error.code)) {
+                await discardUnsent(db, uploadDoc, plan, device);
+            }
+            if (!error.retryable && !(error instanceof TypeError)) throw error;
+            // A timeout may mean the server accepted the body. Only read; never resend it here.
+            if (error.code === 'google_write_auth_retry' || error.code === 'cloud_changed_during_sync') throw error;
+        }
+        const head = await drive.downloadJsonFile(SYNC_FILE_NAME);
+        if (head?.status === 'not_configured') return head;
+        if (!head) throw syncFailure('google_write_unconfirmed', true);
+        validateSyncDocument(head);
+        for (const key of plan.upload_keys) {
+            const expected = uploadDoc.entities[key], actual = head.entities[key];
+            if (!actual || head.tombstones[key] || actual.id !== expected.id || actual.key !== key ||
+                actual.table !== expected.table || actual.hash !== expected.hash ||
+                stableJson(actual.record) !== stableJson(expected.record)) throw syncFailure('google_write_unconfirmed', true);
+        }
+        for (const key of plan.upload_tombstones) {
+            if (head.entities[key] || stableJson(head.tombstones[key]) !== stableJson(uploadDoc.tombstones[key])) {
+                throw syncFailure('google_write_unconfirmed', true);
+            }
+        }
+        // Other records may already differ even though this upload's own
+        // operation is confirmed. Acknowledge it, then re-read before merging.
+        const changedElsewhere = stableJson(head.entities) !== stableJson(uploadDoc.entities) ||
+            stableJson(head.tombstones) !== stableJson(uploadDoc.tombstones);
+        return { ...(result || { status: 'verified' }), changedElsewhere };
+    }
+
+    async function acknowledgeChromeRecords(db, observed, plan, prior) {
+        return localTransaction(db, async () => {
+            const current = await buildLocalSyncDocument(db);
+            const meta = await readSyncMeta(db);
+            const tombstones = await readSyncTombstones(db);
+            let changed = false;
+            for (const key of plan.upload_keys) {
+                const sent = observed.entities[key], live = current.entities[key];
+                if (!live || tombstones[key]) {
+                    if (tombstones[key]) tombstones[key].last_synced_hash = sent.hash;
+                    changed = true;
+                    continue;
+                }
+                const dirty = stableJson(live.record) !== stableJson(sent.record);
+                changed ||= dirty;
+                meta[key] = { ...meta[key], table: sent.table, id: sent.id, dirty, hash: live.hash, base_record: clone(sent.record),
+                    last_synced_hash: sent.hash, last_synced_at: nowISO(), source_device_id: live.source_device_id };
+                delete meta[key].upload_ancestor;
+                delete meta[key].pending_uploads;
+                const device = current.device_id;
+                const before = prior?.devices?.[device]?.last_seen_at ?? null;
+                const after = observed.devices?.[device]?.last_seen_at;
+                if (sent.table === 'tasks' && prior?.entities[key] && after && before !== after) {
+                    meta[key].upload_ancestor = { device, before, after, record: clone(prior.entities[key].record) };
+                }
+            }
+            for (const key of plan.upload_tombstones) {
+                if (tombstones[key] && stableJson(tombstones[key]) === stableJson(observed.tombstones[key])) {
+                    tombstones[key].last_synced_at = nowISO();
+                } else changed = true;
+            }
+            await writeSyncMeta(db, meta);
+            await writeSyncTombstones(db, tombstones);
+            return changed;
+        }, SNAPSHOT_TABLES);
+    }
+
+    async function markUploadedEntitiesClean(db, uploadDoc, mergePlan, prior) {
+        if (isChromeSync()) return acknowledgeChromeRecords(db, uploadDoc, mergePlan, prior);
         const meta = await readSyncMeta(db);
         const tombstones = await readSyncTombstones(db);
         const syncedAt = nowISO();
@@ -1722,7 +2312,18 @@
                 await finishHistory('not_configured', { reason: cloudDoc.reason || 'not_configured' });
                 return cloudDoc;
             }
-            const mergePlan = planSyncMerge(localDoc, cloudDoc);
+            const chrome = isChromeSync();
+            async function deferMissing(plan) {
+                await saveGoogleSyncState(db, { status: 'pending_retry', reason: 'google_cloud_missing',
+                    conflict_count: 0, deferred_count: plan.deferred.length });
+                await finishHistory('pending_retry', { reason: 'google_cloud_missing', counts: syncHistoryCountsFromPlan(plan) });
+                return { status: 'pending_retry', reason: 'google_cloud_missing', deferred_count: plan.deferred.length };
+            }
+            const mergePlan = planSyncMerge(localDoc, cloudDoc, chrome ? await readSyncMeta(db) : undefined);
+            if (chrome && !cloudDoc && (mergePlan.deferred.length ||
+                Object.values(localDoc.tombstones).some(marker => marker.last_synced_at) ||
+                await getSettingValue(db, GOOGLE_SYNC_LAST_SUCCESS_KEY, null) ||
+                (await getSettingValue(db, GOOGLE_SYNC_CONFLICTS_KEY, [])).length)) return deferMissing(mergePlan);
 
             if (mergePlan.conflicts.length > 0) {
                 await saveGoogleSyncConflicts(db, mergePlan.conflicts);
@@ -1734,11 +2335,11 @@
                 return { status: 'conflict', mergePlan, conflicts: mergePlan.conflicts };
             }
 
-            if (mergePlan.apply_local.length > 0) {
-                await applyMergePlanToLocal(db, mergePlan, cloudDoc);
-            }
+            if (chrome) await applyChromePlan(db, mergePlan, localDoc, cloudDoc);
+            else if (mergePlan.apply_local.length > 0) await applyMergePlanToLocal(db, mergePlan, cloudDoc);
 
             if (mergePlan.upload_keys.length === 0 && mergePlan.upload_tombstones.length === 0) {
+                if (mergePlan.deferred?.length) return deferMissing(mergePlan);
                 const successAt = nowISO();
                 const status = mergePlan.apply_local.length ? 'synced' : 'up_to_date';
                 if (status === 'synced') await setSettingValue(db, GOOGLE_SYNC_LAST_SUCCESS_KEY, successAt);
@@ -1757,7 +2358,8 @@
                 return verifyCloudDoc;
             }
             const verifyStamp = verifyCloudDoc?.cloud_updated_at || null;
-            if ((mergePlan.base_cloud_updated_at || null) !== verifyStamp && cloudDoc) {
+            if (isChromeSync() ? !sameCloudBase(cloudDoc, verifyCloudDoc)
+                : (mergePlan.base_cloud_updated_at || null) !== verifyStamp && cloudDoc) {
                 await saveGoogleSyncState(db, { status: 'pending_retry', reason: 'cloud_changed_during_sync' });
                 await finishHistory('pending_retry', {
                     reason: 'cloud_changed_during_sync',
@@ -1767,14 +2369,41 @@
                 return { status: 'stale_cloud_retry', reason: 'cloud_changed_during_sync' };
             }
 
-            const uploadMergePlan = planSyncMerge(localAfterApply, verifyCloudDoc || cloudDoc);
+            const uploadMergePlan = planSyncMerge(localAfterApply, verifyCloudDoc || cloudDoc, chrome ? await readSyncMeta(db) : undefined);
+            if (isChromeSync() && (uploadMergePlan.conflicts.length || uploadMergePlan.apply_local.length)) {
+                throw syncFailure('google_local_changed', true);
+            }
+            if (isChromeSync() && !uploadMergePlan.upload_keys.length && !uploadMergePlan.upload_tombstones.length) {
+                throw syncFailure('google_local_changed', true);
+            }
+            if (chrome && uploadMergePlan.recovery.some(item => !mergePlan.recovery.some(saved =>
+                saved.key === item.key && stableJson(saved.record) === stableJson(item.record)))) {
+                throw syncFailure('google_local_changed', true);
+            }
             const uploadDoc = mergedCloudDocument(localAfterApply, verifyCloudDoc || cloudDoc, uploadMergePlan, options);
-            const uploadResult = await driveClient.uploadJsonFile(SYNC_FILE_NAME, uploadDoc);
+            if (chrome && driveClient.coordinated) {
+                await rememberTaskUpload(db, uploadDoc, uploadMergePlan, localAfterApply.device_id);
+            }
+            const uploadResult = isChromeSync() ? await confirmChromeUpload(driveClient, uploadDoc, uploadMergePlan,
+                verifyCloudDoc, localAfterApply.device_id, db)
+                : await driveClient.uploadJsonFile(SYNC_FILE_NAME, uploadDoc);
             if (uploadResult?.status === 'not_configured') {
                 await finishHistory('not_configured', { reason: uploadResult.reason || 'not_configured' });
                 return uploadResult;
             }
-            await markUploadedEntitiesClean(db, uploadDoc, uploadMergePlan);
+            const pendingEdit = await markUploadedEntitiesClean(db, uploadDoc, uploadMergePlan, verifyCloudDoc);
+            if (uploadMergePlan.deferred?.length) return deferMissing(uploadMergePlan);
+            if (chrome && uploadResult.changedElsewhere) {
+                const reason = 'cloud_changed_during_sync';
+                await saveGoogleSyncState(db, { status: 'pending_retry', reason });
+                await finishHistory('pending_retry', { reason, counts: syncHistoryCountsFromPlan(uploadMergePlan) });
+                return { status: 'pending_retry', reason };
+            }
+            if (pendingEdit) {
+                await saveGoogleSyncState(db, { status: 'pending_retry', reason: 'google_local_changed' });
+                await finishHistory('pending_retry', { reason: 'google_local_changed', counts: syncHistoryCountsFromPlan(uploadMergePlan) });
+                return { status: 'pending_retry', reason: 'google_local_changed' };
+            }
             await setSettingValue(db, GOOGLE_SYNC_LAST_SUCCESS_KEY, uploadDoc.cloud_updated_at);
             await saveGoogleSyncConflicts(db, [], {
                 status: 'connected',
@@ -1792,6 +2421,10 @@
             });
             return { status: 'synced', mergePlan, uploadDoc, uploadResult };
         } catch (error) {
+            if (driveClient.coordinated && error.code === 'cloud_changed_during_sync' && !options.replanned) {
+                await finishHistory('pending_retry', { reason: error.code });
+                return runAutoSync(db, driveClient, { ...options, replanned: true });
+            }
             const syncError = serializeSyncError(error);
             await finishHistory('failed', {
                 reason: syncError.reason,
@@ -1804,8 +2437,9 @@
 
     async function shouldRunAutoSync(db, options = {}) {
         const force = options.force === true;
-        if (force) return true;
         const state = await getGoogleSyncState(db);
+        if (isChromeSync() && (!state || isChromeDisconnected(state))) return false;
+        if (force) return true;
         if (state?.status !== 'connected' && state?.status !== 'conflict' && state?.status !== 'pending_retry') return false;
         const lastRun = await getSettingValue(db, GOOGLE_SYNC_LAST_RUN_KEY, null);
         if (!lastRun) return true;
@@ -1842,21 +2476,6 @@
             ? createTimeWherePlatformAuthAdapter(global.TimeWherePlatform)
             : createChromeIdentityAuthAdapter(typeof chrome !== 'undefined' ? chrome : null);
         return createDriveAppDataClient({ authAdapter });
-    }
-
-    function isChromeSync() {
-        return global.TimeWherePlatform?.name === 'chrome-extension';
-    }
-
-    function syncFailure(code, retryable = false) {
-        return Object.assign(new Error(code), { code, retryable });
-    }
-
-    // The lock spans the final DB status update too. Never hold a Dexie transaction over network I/O.
-    function withChromeSyncLock(job) {
-        if (!isChromeSync() || (!global.document && !global.chrome?.runtime?.id)) return job(runAutoSync);
-        if (!global.navigator?.locks?.request) return Promise.reject(syncFailure('google_sync_lock_unavailable'));
-        return global.navigator.locks.request('timewhere-google-sync-v1', () => job(runAutoSync));
     }
 
     function getPlatformSyncService() {
@@ -1919,7 +2538,12 @@
                     force: 'local_over_cloud'
                 }
             };
-            const result = await driveClient.uploadJsonFile(SYNC_FILE_NAME, uploadDoc);
+            const mergePlan = {
+                upload_keys: Object.keys(uploadDoc.entities),
+                upload_tombstones: Object.keys(uploadDoc.tombstones || {})
+            };
+            const result = isChromeSync() ? await confirmChromeUpload(driveClient, uploadDoc, mergePlan)
+                : await driveClient.uploadJsonFile(SYNC_FILE_NAME, uploadDoc);
             if (result?.status === 'not_configured') {
                 await appendGoogleSyncHistory(db, {
                     started_at: startedAt,
@@ -1931,11 +2555,8 @@
                 });
                 return result;
             }
-            const mergePlan = {
-                upload_keys: Object.keys(uploadDoc.entities),
-                upload_tombstones: Object.keys(uploadDoc.tombstones || {})
-            };
-            await markUploadedEntitiesClean(db, uploadDoc, mergePlan);
+            if (await markUploadedEntitiesClean(db, uploadDoc, mergePlan)) throw syncFailure('google_local_changed', true);
+            if (isChromeSync() && result.changedElsewhere) throw syncFailure('cloud_changed_during_sync', true);
             await saveGoogleSyncConflicts(db, [], { status: 'connected', last_force_upload_at: uploadDoc.cloud_updated_at });
             await appendGoogleSyncHistory(db, {
                 started_at: startedAt,
@@ -2015,6 +2636,7 @@
     }
 
     async function resolveSyncConflicts(db, driveClient, conflicts = [], choices = {}, options = {}) {
+        if (isChromeSync()) return runAutoSync(db, driveClient, options);
         const applied = [];
         for (const conflict of conflicts || []) {
             const choice = choices[conflict.conflict_id] || choices[conflict.key] || 'skip';
@@ -2134,6 +2756,7 @@
         createManifest,
         createChromeIdentityAuthAdapter,
         createTimeWherePlatformAuthAdapter,
+        prepareSyncDevice,
         createDriveAppDataClient,
         getGoogleSyncState,
         saveGoogleSyncState,
@@ -2154,6 +2777,8 @@
         applyMergePlanToLocal,
         TASKS_APPLIED_CHANNEL,
         withChromeSyncLock,
+        isChromeDisconnected,
+        checkChromeAccount,
         runAutoSync: (...args) => withChromeSyncLock(() => runAutoSync(...args)),
         shouldRunAutoSync,
         maybeRunAutoSync: (...args) => withChromeSyncLock(() => maybeRunAutoSync(...args)),

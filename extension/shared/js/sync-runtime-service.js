@@ -28,12 +28,12 @@
         return error.retryable === true
             || httpStatus === 429
             || httpStatus >= 500
-            || /fetch failed|network request failed|ENOTFOUND|ECONNRESET|ETIMEDOUT|ECONNABORTED|offline/i.test(message);
+            || /failed to fetch|fetch failed|network request failed|ENOTFOUND|ECONNRESET|ETIMEDOUT|ECONNABORTED|offline/i.test(message);
     }
 
     function createSyncRuntimeService(options = {}) {
         const platformScope = options.platform_scope || 'page_runtime';
-        const chromeRuntime = platformScope === 'chrome_page_runtime';
+        const autoMerge = platformScope === 'chrome_page_runtime';
         const statusEventName = options.status_event_name || 'timewhere-sync-runtime-status';
         const triggerPrefix = options.sync_trigger_prefix || platformScope;
         const timers = { interval: null, debounce: null, retry: null, longRunning: null };
@@ -115,7 +115,7 @@
             const db = getDb();
             if (!api || !db?.getSetting) return snapshot();
             const syncState = await api.getGoogleSyncState(db).catch(() => null);
-            const conflicts = await db.getSetting(api.GOOGLE_SYNC_CONFLICTS_KEY).catch(() => []);
+            const conflicts = autoMerge ? [] : await db.getSetting(api.GOOGLE_SYNC_CONFLICTS_KEY).catch(() => []);
             const conflictCount = Array.isArray(conflicts) ? conflicts.length : Number(syncState?.conflict_count || 0);
             state.conflict_count = conflictCount;
             if (syncState?.last_success_at || syncState?.last_restore_at || syncState?.last_force_upload_at) {
@@ -124,10 +124,14 @@
             if (syncState?.last_failed_at) state.last_failed_at = syncState.last_failed_at;
             if (syncState?.last_error) state.last_error = syncState.last_error;
             if (syncState?.reason) state.last_reason = syncState.reason;
-            if (syncState?.status === 'conflict' || conflictCount > 0) {
+            if (!autoMerge && (syncState?.status === 'conflict' || conflictCount > 0)) {
                 state.status = 'paused';
                 state.paused = true;
                 state.pause_reason = 'conflict';
+            } else if (state.pause_reason === 'conflict') {
+                state.paused = false;
+                state.pause_reason = null;
+                state.status = syncState?.status || 'idle';
             }
             return snapshot();
         }
@@ -223,12 +227,14 @@
             const db = getDb();
             if (!api || !db) return { ok: false, status: 'not_ready', reason: 'sync_runtime_not_ready' };
             const syncState = await api.getGoogleSyncState(db);
-            if (chromeRuntime && (!syncState || syncState.status === 'not_configured')) {
+            if (platformScope === 'chrome_page_runtime' && (!syncState || syncState.status === 'not_configured' ||
+                syncState.status === 'failed' && (api.isChromeDisconnected?.(syncState) ||
+                    (!syncState.connected_at && !syncState.last_success_at && !syncState.last_restore_at && !syncState.last_force_upload_at)))) {
                 return { ok: false, status: 'idle', reason: 'not_connected' };
             }
             // Read AFTER taking the shared Web Lock. A page ahead of us (or
             // the worker) may already have serviced this tick or local edit.
-            if (chromeRuntime && (optionsForRun.checkMs || optionsForRun.writtenAt)) {
+            if (autoMerge && (optionsForRun.checkMs || optionsForRun.writtenAt)) {
                 const last = Date.parse(syncState.last_run_at);
                 const age = (optionsForRun.requestedAt ?? Date.now()) - last;
                 if (last <= Date.now() && (optionsForRun.writtenAt
@@ -238,19 +244,23 @@
                         nextCheck: last + CHROME_FOREGROUND_MS };
                 }
             }
-            const conflicts = await db.getSetting(api.GOOGLE_SYNC_CONFLICTS_KEY).catch(() => []);
+            const conflicts = autoMerge ? [] : await db.getSetting(api.GOOGLE_SYNC_CONFLICTS_KEY).catch(() => []);
             const conflictCount = Array.isArray(conflicts) ? conflicts.length : Number(syncState?.conflict_count || 0);
             state.conflict_count = conflictCount;
-            if (syncState?.status === 'conflict' || conflictCount > 0) {
+            if (!autoMerge && (syncState?.status === 'conflict' || conflictCount > 0)) {
                 return { ok: false, status: 'paused', reason: 'conflict', conflict_count: conflictCount };
             }
             if (state.paused && state.pause_reason && state.pause_reason !== 'conflict') {
                 return { ok: false, status: 'paused', reason: state.pause_reason };
             }
-            if (!optionsForRun.force && syncState?.status === 'failed' && syncState.retryable === false) {
+            const silentProbe = platformScope === 'chrome_page_runtime' && (['google_reconnect_required',
+                'google_profile_sign_in_required', 'account_mismatch'].includes(syncState?.reason) ||
+                syncState?.last_http_status === 401 || /failed to fetch|OAuth2|Google auth token/i.test(syncState?.last_error || ''));
+            if (!silentProbe && !optionsForRun.force && syncState?.status === 'failed' && syncState.retryable === false) {
                 return { ok: false, status: 'failed', reason: syncState.reason || 'non_retryable_failure' };
             }
-            if (!optionsForRun.force && !['connected', 'pending_retry', 'syncing', 'failed'].includes(syncState?.status)) {
+            if (!optionsForRun.force && !(autoMerge && syncState?.status === 'conflict') &&
+                !['connected', 'pending_retry', 'syncing', 'failed'].includes(syncState?.status)) {
                 return { ok: false, status: 'idle', reason: syncState?.status || 'not_connected' };
             }
             return { ok: true, syncState };
@@ -293,7 +303,7 @@
 
                 const driveClient = getDriveClient();
                 if (!driveClient) return { status: 'not_ready', reason: 'drive_client_unavailable', platform_scope: platformScope };
-                if (chromeRuntime) {
+                if (autoMerge) {
                     if (state.started) armForeground();
                     // Anchor the recurring fallback to the latest actual check,
                     // even when the last extension tab closes immediately.
@@ -308,7 +318,7 @@
                     coalesced_pending: runOptions.coalesced_pending === true
                 });
 
-                if (result?.status === 'conflict') {
+                if (!autoMerge && result?.status === 'conflict') {
                     state.failure_count = 0;
                     state.conflict_count = result.conflicts?.length || 0;
                     pause('conflict');
@@ -327,6 +337,7 @@
                 state.failure_count = 0;
                 state.retryable = false;
                 state.last_error = null;
+                state.last_reason = null;
                 clearRetryTimer();
                 await refreshFromDb();
                 emitStatus();
@@ -385,7 +396,7 @@
             if (!runOptions.force && state.retry_after && new Date(state.retry_after).getTime() > now) {
                 return { status: 'backoff', retry_after: state.retry_after, platform_scope: platformScope };
             }
-            if (chromeRuntime && !runOptions.force) {
+            if (autoMerge && !runOptions.force) {
                 if (currentRun) return currentRun;
                 const checkMs = runOptions.reason === 'interval' ? CHROME_FOREGROUND_MS :
                     runOptions.reason === 'background_alarm' ? CHROME_BACKGROUND_MS - 1000 : CHROME_FOCUS_DEDUP_MS;
@@ -407,14 +418,14 @@
             if (!isSupported()) return { status: 'not_supported', reason: options.unsupported_reason || 'platform_not_supported', platform_scope: platformScope };
             if (timers.debounce) global.clearTimeout(timers.debounce);
             const writtenAt = Date.now();
-            const delay = Number(runOptions.debounce_ms ?? (chromeRuntime ? CHROME_WRITE_MS : DEFAULT_DEBOUNCE_MS));
+            const delay = Number(runOptions.debounce_ms ?? (autoMerge ? CHROME_WRITE_MS : DEFAULT_DEBOUNCE_MS));
             state.next_run_at = new Date(writtenAt + delay).toISOString();
             timers.debounce = global.setTimeout(() => {
                 timers.debounce = null;
                 requestRun({ reason: runOptions.reason || 'debounced_write', force: runOptions.force !== false,
-                    writtenAt: chromeRuntime ? writtenAt : undefined });
+                    writtenAt: autoMerge ? writtenAt : undefined });
             }, delay);
-            if (chromeRuntime && options.handOffWrite && runOptions.debounce_ms == null) {
+            if (autoMerge && options.handOffWrite && runOptions.debounce_ms == null) {
                 // Keep the page timer as fallback only if the worker didn't acknowledge.
                 const fallback = timers.debounce;
                 options.handOffWrite().then(reply => {
@@ -441,17 +452,17 @@
 
         function onFocus() {
             if (global.document?.visibilityState === 'hidden') return;
-            if (chromeRuntime) armForeground();
+            if (autoMerge) armForeground();
             requestRun({ reason: 'window_focus', force: false });
         }
 
         function onVisibility() {
-            if (chromeRuntime) armForeground();
+            if (autoMerge) armForeground();
             if (global.document.visibilityState === 'visible') requestRun({ reason: 'visibility_visible', force: false });
         }
 
         function onOnline() {
-            requestRun({ reason: 'network_online', force: !chromeRuntime });
+            requestRun({ reason: 'network_online', force: !autoMerge });
         }
 
         function start(startOptions = {}) {
@@ -461,7 +472,7 @@
             state.service_started_at = nowISO();
             const intervalMs = Number(startOptions.interval_ms || DEFAULT_INTERVAL_MS);
             state.next_run_at = new Date(Date.now() + intervalMs).toISOString();
-            if (chromeRuntime) armForeground();
+            if (autoMerge) armForeground();
             else timers.interval = global.setInterval(() => {
                 state.next_run_at = new Date(Date.now() + intervalMs).toISOString();
                 requestRun({ reason: 'interval', force: false });

@@ -65,6 +65,17 @@
 
         return {
             name: 'chrome-extension',
+            // Only a controlled build declares this exact host pattern. Never
+            // take a sync endpoint from user data, settings or a Drive file.
+            get syncGateway() {
+                const hosts = chromeRef.runtime.getManifest?.().host_permissions || [];
+                const pins = hosts.filter(host => host.endsWith('/sync/v1/*'));
+                if (!pins.length) return null;
+                if (pins.length !== 1 || !/^https:\/\/[\w.-]+\/sync\/v1\/\*$/.test(pins[0])) {
+                    throw new Error('invalid_sync_gateway');
+                }
+                return { origin: new URL(pins[0]).origin, extension: chromeRef.runtime.id };
+            },
             window: {
                 async openMain(route = DEFAULT_MAIN_ROUTE) {
                     const url = resolveChromeUrl(chromeRef, route);
@@ -177,14 +188,19 @@
                     }
                     return { status: 'configured' };
                 },
-                async getGoogleToken({ interactive = false, scopes = null } = {}) {
+                async getGoogleToken({ interactive = false, scopes = null, accountId = null } = {}) {
                     const status = this.getStatus();
                     if (status.status === 'not_configured') return status;
                     if (!chromeRef?.identity?.getAuthToken) return { status: 'not_configured', reason: 'identity_unavailable' };
                     const details = { interactive };
+                    if (accountId) details.account = { id: accountId };
                     if (Array.isArray(scopes) && scopes.length) details.scopes = scopes;
                     const token = await chromeCallbackPromise(chromeRef, done => chromeRef.identity.getAuthToken(details, done));
-                    return { status: token ? 'ok' : 'not_configured', token: token || null };
+                    if (!token) throw new Error('Google auth token unavailable');
+                    return { status: 'ok', token };
+                },
+                async invalidateGoogleToken(token) {
+                    await chromeCallbackPromise(chromeRef, done => chromeRef.identity.removeCachedAuthToken({ token }, done));
                 },
                 async getAccountInfo() {
                     if (!chromeRef?.identity?.getProfileUserInfo) return { email: null };
