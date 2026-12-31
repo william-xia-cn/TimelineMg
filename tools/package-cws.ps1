@@ -1,7 +1,8 @@
 param(
     [string]$Version,
     [string]$CwsOAuthClientId = "541406150907-u6pvenpfdpgfmgnv8h9f126l4hc4oru9.apps.googleusercontent.com",
-    [switch]$ControlledGateway
+    [switch]$ControlledGateway,
+    [switch]$ReviewRevision1
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,13 +25,15 @@ if ($Version -eq '0.4.1' -and !$ControlledGateway) {
     throw "0.4.1 requires -ControlledGateway; refusing a direct-write store build"
 }
 if ($ControlledGateway -and $Version -ne '0.4.1') { throw "Unsupported controlled version" }
+if ($ReviewRevision1 -and !$ControlledGateway) { throw "Review revision requires -ControlledGateway" }
+$storeVersion = if ($ReviewRevision1) { '0.4.1.1' } else { $Version }
 
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $stage = Join-Path $tmpRoot ('cws-' + [IO.Path]::GetRandomFileName())
-$zipPath = Join-Path $distRoot "TimeWhere-$Version-private-cws-sanitized-$stamp.zip"
+$zipPath = Join-Path $distRoot "TimeWhere-$storeVersion-private-cws-sanitized-$stamp.zip"
 
 if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $zipPath)) {
     throw "Store package already exists for this timestamp"
@@ -41,6 +44,7 @@ Copy-Item -Path $extensionRoot -Destination $stage -Recurse
 $manifestPath = Join-Path $stage "manifest.json"
 $manifest = Get-Content -Raw -Encoding UTF8 -Path $manifestPath | ConvertFrom-Json
 if ($manifest.version -cne $Version) { throw "Version changed while staging" }
+$manifest.version = $storeVersion
 if ($ControlledGateway) {
     $sync = [IO.File]::ReadAllText((Join-Path $stage 'shared/js/google-sync.js'))
     if ($manifest.name -cne 'TimeWhere' -or ($manifest.host_permissions -match '/sync/v1/') -or
@@ -80,7 +84,7 @@ try {
 }
 
 $result = [pscustomobject]@{
-    version = $Version
+    version = $storeVersion
     zip = $zipPath
     sha256 = $hash
     cws_oauth_client_id = $CwsOAuthClientId

@@ -185,6 +185,35 @@ async function chromeReliability() {
     global.TimeWherePlatform = { name: 'chrome-extension' };
     try {
         const api = GoogleSync;
+        {
+            const src = new FakeDB(), db = new FakeDB();
+            const yesterday = { date: '2026-01-01', status: 'draft', general_notes: 'kept', updated_at: '2026-01-01T10:00:00Z' };
+            await src.db.daily_journals.put(yesterday);
+            const drive = makeDriveClient(await api.buildLocalSyncDocument(src));
+            await api.forceRestoreCloudToLocal(db, drive);
+            const today = { date: '2026-01-02', status: 'snapshot', planned_notes: '', general_notes: '',
+                snapshot_at: '2026-01-02T00:01:00Z', planned_task_snapshots: [], submitted_at: null };
+            await db.db.daily_journals.put(today);
+            await db.db.daily_journals.put({ ...yesterday, completion_snapshot_at: today.snapshot_at,
+                completion_task_snapshots: [], completion_extra_task_snapshots: [], updated_at: today.snapshot_at });
+            const plan = async () => api.planSyncMerge(await api.buildLocalSyncDocument(db), drive.state.doc, db.settings.google_sync_meta);
+            check.deepEqual((await plan()).upload_keys, [], 'idle bootstrap/rollover must not upload journal changes');
+            await api.runAutoSync(db, drive);
+            check.equal(drive.state.uploads.length, 0);
+            for (const status of ['draft', 'submitted']) {
+                await db.db.daily_journals.put({ ...today, status, general_notes: 'manual' });
+                check.deepEqual((await plan()).upload_keys, ['daily_journals:' + today.date]);
+                await api.runAutoSync(db, drive);
+                const saved = drive.state.doc.entities['daily_journals:' + today.date].record;
+                check.equal(saved.status, status);
+                check.equal(saved.general_notes, 'manual');
+            }
+            await db.db.daily_journals.put({ ...yesterday, general_notes: '' });
+            check.ok((await plan()).upload_keys.includes('daily_journals:' + yesterday.date), 'explicit clearing still uploads');
+            await api.runAutoSync(db, drive);
+            check.equal(drive.state.doc.entities['daily_journals:' + yesterday.date].record.general_notes, '');
+            assert('Chrome idle journal clocks stay local; drafts, submission and explicit clearing sync', true);
+        }
         check.equal(api.isChromeDisconnected({ status: 'connected', disconnected_at: '2026-01-01', connected_at: '2026-02-01' }), false);
         check.equal(api.isChromeDisconnected({ status: 'failed', disconnected_at: '2026-02-01', connected_at: '2026-01-01' }), true);
         const key = 'tasks:task-1';
@@ -511,6 +540,23 @@ async function chromeCadence() {
             ['local_write', 'manual_sync']);
         const scheduled = a.scheduleRun();
         assertEqual('Chrome local changes debounce for three seconds', Date.parse(scheduled.next_run_at) - now, 3000);
+        now += 181000;
+        Object.assign(account, { status: 'failed', retryable: false, reason: 'sync_device_not_paired',
+            connected_at: new Date(now - 900000).toISOString() });
+        api.isChromeDisconnected = GoogleSync.isChromeDisconnected;
+        api.canResumeDeviceSync = async () => false;
+        const n = calls.length;
+        await tick(a, 'interval');
+        api.canResumeDeviceSync = async () => true;
+        account.disconnected_at = new Date(now - 1).toISOString();
+        await tick(b, 'background_alarm');
+        delete account.disconnected_at;
+        account.reason = 'sync_gateway_rejected';
+        await tick(a, 'interval');
+        assertEqual('No automatic run without device, after disconnect or for unrelated rejection', calls.length, n);
+        account.reason = 'sync_device_not_paired';
+        await Promise.all([tick(a, 'interval'), tick(b, 'background_alarm')]);
+        assertEqual('Pairing resumes through one ordinary scheduled check under the shared lock', calls.slice(n), ['interval']);
     } finally {
         Date.now = realNow;
         a.stop();

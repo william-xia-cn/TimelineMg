@@ -1056,6 +1056,23 @@
         return global.btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     }
 
+    // Local readiness only. Every actual upload still needs gateway authorization.
+    async function canResumeDeviceSync(db, state) {
+        if (!isChromeSync() || state?.status !== 'failed' || isChromeDisconnected(state) ||
+            state.reason !== 'sync_device_not_paired' ||
+            !(state.connected_at || state.last_success_at || state.last_restore_at || state.last_force_upload_at)) return false;
+        const pin = global.TimeWherePlatform.syncGateway;
+        if (!pin || global.location?.origin !== 'chrome-extension://' + pin.extension ||
+            !await getSettingValue(db, GOOGLE_SYNC_DEVICE_ID_KEY, null)) return false;
+        try {
+            const pair = await syncDeviceKey(false);
+            return !!(pair.publicKey && pair.privateKey);
+        } catch (error) {
+            if (error.code === 'sync_device_not_paired') return false;
+            throw error;
+        }
+    }
+
     async function prepareSyncDevice() {
         const pin = global.TimeWherePlatform?.syncGateway;
         if (!pin || global.location.origin !== 'chrome-extension://' + pin.extension) throw syncFailure('sync_gateway_required');
@@ -1110,7 +1127,11 @@
         } catch { throw syncFailure('google_write_unconfirmed', true); }
         if (result?.reason === 'snapshot_conflict') throw syncFailure('cloud_changed_during_sync', true);
         if (result?.reason === 'write_busy') throw syncFailure('sync_gateway_not_sent', true);
-        if (['access_denied', 'invalid_origin', 'invalid_delta'].includes(result?.reason)) throw syncFailure('sync_gateway_rejected');
+        if (['access_denied', 'invalid_origin', 'invalid_delta'].includes(result?.reason)) {
+            // Key preparation may precede operator approval. Never classify invalid data as pairing.
+            if (context.awaitingPairing && result.reason !== 'invalid_delta') throw syncFailure('sync_device_not_paired');
+            throw syncFailure('sync_gateway_rejected');
+        }
         throw syncFailure('sync_gateway_busy', true);
     }
 
@@ -1481,12 +1502,35 @@
         return snapshot;
     }
 
+    const journalClockFields = new Set(['updated_at', 'snapshot_at', 'planned_task_snapshots', 'daily_pool_snapshots',
+        'completion_snapshot_at', 'completion_task_snapshots', 'completion_extra_task_snapshots']);
+
+    function journalAuthoredFields(row) {
+        return Object.fromEntries(Object.entries(row).filter(([key]) => !journalClockFields.has(key)));
+    }
+
+    function isAutomaticJournal(row) {
+        if (row.status !== 'snapshot' || !row.snapshot_at || !Array.isArray(row.planned_task_snapshots)) return false;
+        return Object.entries(journalAuthoredFields(row)).every(([k, v]) =>
+            ['status', 'date', 'created_at'].includes(k) ||
+            (k === 'submitted_at' && v == null) ||
+            (['general_notes', 'planned_notes', 'delayed_notes', 'extra_done_notes'].includes(k) && v === '') ||
+            (['completed_task_snapshots', 'delayed_task_snapshots', 'extra_done_task_snapshots'].includes(k) &&
+                Array.isArray(v) && !v.length));
+    }
+
     function entityFromRecord(table, record, meta = {}, deviceId = null) {
         const id = recordKey(table, record);
         if (id == null) return null;
         const key = syncEntityKey(table, id);
         const syncMeta = meta[key] || {};
-        const cleanRecord = makeComparableRecordForSync(table, record, syncMeta);
+        let cleanRecord = makeComparableRecordForSync(table, record, syncMeta);
+        // Background journal clocks update local review material without an author action.
+        const base = syncMeta.base_record;
+        if (table === 'daily_journals' && isChromeSync() && base && hashValue(base) === syncMeta.last_synced_hash &&
+            stableJson(journalAuthoredFields(cleanRecord)) === stableJson(journalAuthoredFields(base))) {
+            cleanRecord = clone(base);
+        }
         const hash = hashValue(cleanRecord);
         return {
             key,
@@ -1735,6 +1779,7 @@
                 continue;
             }
             if (!right) {
+                if (table === 'daily_journals' && left && !left.last_synced_hash && isAutomaticJournal(left.record)) continue;
                 if (left) plan.upload_keys.push(key);
                 continue;
             }
@@ -2186,10 +2231,12 @@
     async function confirmChromeUpload(drive, uploadDoc, plan, base, device, db) {
         let result;
         try {
-            result = await drive.uploadJsonFile(SYNC_FILE_NAME, uploadDoc, { plan, base, device });
+            const awaitingPairing = drive.coordinated && (await getGoogleSyncState(db))?.reason === 'sync_device_not_paired';
+            result = await drive.uploadJsonFile(SYNC_FILE_NAME, uploadDoc, { plan, base, device, awaitingPairing });
             if (result?.status === 'not_configured') return result;
         } catch (error) {
-            if (db && drive.coordinated && ['sync_gateway_not_sent', 'sync_gateway_rejected', 'cloud_changed_during_sync'].includes(error.code)) {
+            if (db && drive.coordinated && ['sync_device_not_paired', 'sync_gateway_not_sent', 'sync_gateway_rejected',
+                'cloud_changed_during_sync'].includes(error.code)) {
                 await discardUnsent(db, uploadDoc, plan, device);
             }
             if (!error.retryable && !(error instanceof TypeError)) throw error;
@@ -2446,7 +2493,8 @@
         const state = await getGoogleSyncState(db);
         if (isChromeSync() && (!state || isChromeDisconnected(state))) return false;
         if (force) return true;
-        if (state?.status !== 'connected' && state?.status !== 'conflict' && state?.status !== 'pending_retry') return false;
+        if (state?.status !== 'connected' && state?.status !== 'conflict' && state?.status !== 'pending_retry' &&
+            !await canResumeDeviceSync(db, state)) return false;
         const lastRun = await getSettingValue(db, GOOGLE_SYNC_LAST_RUN_KEY, null);
         if (!lastRun) return true;
         return Date.now() - new Date(lastRun).getTime() >= (options.throttle_ms ?? AUTO_SYNC_THROTTLE_MS);
@@ -2763,6 +2811,7 @@
         createChromeIdentityAuthAdapter,
         createTimeWherePlatformAuthAdapter,
         prepareSyncDevice,
+        canResumeDeviceSync,
         createDriveAppDataClient,
         getGoogleSyncState,
         saveGoogleSyncState,

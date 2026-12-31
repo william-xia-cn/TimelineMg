@@ -40,6 +40,8 @@ assert.equal(path.basename(candidate), 'runtime');
         });
         const result = await page.evaluate(async () => {
             if (document.body.innerText.includes('设置页初始化失败')) throw Error('Settings setup failed');
+            // Only the fixture runtimes below may schedule work against this synthetic DB.
+            TimeWhereChromeSyncService.stop();
             const db = TimeWhereDB, api = TimeWhereGoogleSync;
             const gateway = TimeWherePlatform.syncGateway;
             const origin = 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app';
@@ -51,7 +53,7 @@ assert.equal(path.basename(candidate), 'runtime');
             const task = { id: 'fixture', title: 'synthetic', duration: 45 };
             await db.db.tasks.put(task);
             await api.markEntityDirty(db, 'tasks', task.id, task);
-            let mode = 'unpaired', registered, wrongAccount = false;
+            let mode = 'unpaired', registered, wrongAccount = false, reads = 0;
             const posts = [], violations = [];
             const client = api.createDriveAppDataClient({
                 authAdapter: {
@@ -62,6 +64,7 @@ assert.equal(path.basename(candidate), 'runtime');
                     const request = new URL(url);
                     if (request.origin === 'https://www.googleapis.com' && (options.method || 'GET') === 'GET' &&
                         request.pathname.startsWith('/drive/v3/files')) {
+                        reads++;
                         return Response.json(request.searchParams.get('alt') === 'media' ? base : { files: [{ id: 'fixture' }] });
                     }
                     if (url !== origin + '/sync/v1/commit' || options.method !== 'POST') {
@@ -76,6 +79,16 @@ assert.equal(path.basename(candidate), 'runtime');
                         violations.push('unexpected gateway envelope');
                     }
                     posts.push(mode);
+                    if (mode === 'registered') {
+                        for (const { table, id, record, updated_at } of payload.delta.put) {
+                            const key = table + ':' + id;
+                            const hash = api.hashValue(record);
+                            base.entities[key] = { key, table, id, record, updated_at, hash, last_synced_hash: hash,
+                                source_device_id: payload.delta.device, dirty: false };
+                        }
+                        base.manifest.entity_count = Object.keys(base.entities).length;
+                        return Response.json({ status: 'verified' });
+                    }
                     if (mode === 'offline') throw new TypeError('Failed to fetch');
                     if (mode === 'unconfirmed') return Response.json({ status: 'verified' });
                     return Response.json({ reason: 'access_denied' }, { status: 403 });
@@ -88,21 +101,49 @@ assert.equal(path.basename(candidate), 'runtime');
                     return r.status;
                 } catch (e) { return e.code || e.name; }
             };
-            const outcomes = [await probe()];
+            const runtime = () => TimeWhereSyncRuntimeService.createSyncRuntimeService({
+                platform_scope: 'chrome_page_runtime', db, api, driveClientFactory: () => client
+            });
+            const tick = async (reason = 'interval') => {
+                await api.saveGoogleSyncState(db, { last_run_at: new Date(Date.now() - 181000).toISOString() });
+                const runner = runtime();
+                try {
+                    const result = await runner.requestRun({ reason });
+                    return result.reason || result.status;
+                } finally { runner.stop(); }
+            };
+            await api.saveGoogleSyncState(db, { status: 'connected', connected_at: new Date().toISOString() });
+            const outcomes = [await tick()];
+            const before = reads;
+            outcomes.push(await tick('background_alarm'));
+            const quiet = reads === before && !(await api.readSyncMeta(db))['tasks:fixture'].pending_uploads;
             registered = await api.prepareSyncDevice();
+            mode = 'awaitingApproval';
+            outcomes.push(await tick());
+            const pending = (await api.readSyncMeta(db))['tasks:fixture'];
+            const protectedEdit = pending.dirty && !pending.pending_uploads;
+            mode = 'registered';
+            outcomes.push(await tick('background_alarm'));
+            const recovered = (await api.getGoogleSyncState(db)).status === 'connected' &&
+                !(await api.readSyncMeta(db))['tasks:fixture'].dirty;
+            const edited = { ...task, title: 'second edit' };
+            await db.db.tasks.put(edited);
+            await api.markEntityDirty(db, 'tasks', task.id, edited);
             for (mode of ['denied', 'offline', 'unconfirmed']) outcomes.push(await probe());
             wrongAccount = true;
             outcomes.push(await probe());
-            return { outcomes, posts, violations, unexpectedAuth, dirty: (await api.readSyncMeta(db))['tasks:fixture'].dirty,
+            return { outcomes, posts, quiet, protectedEdit, recovered, violations, unexpectedAuth, dirty: (await api.readSyncMeta(db))['tasks:fixture'].dirty,
                 retained: (await db.db.tasks.get('fixture'))?.duration === 45 };
         });
         assert.deepEqual(result, {
-            outcomes: ['sync_device_not_paired', 'sync_gateway_rejected', 'google_write_unconfirmed',
+            outcomes: ['sync_device_not_paired', 'sync_device_not_paired', 'sync_device_not_paired', 'synced',
+                'sync_gateway_rejected', 'google_write_unconfirmed',
                 'google_write_unconfirmed', 'account_mismatch'],
-            posts: ['denied', 'offline', 'unconfirmed'], violations: [], unexpectedAuth: 0, dirty: true, retained: true
+            posts: ['awaitingApproval', 'registered', 'denied', 'offline', 'unconfirmed'],
+            quiet: true, protectedEdit: true, recovered: true, violations: [], unexpectedAuth: 0, dirty: true, retained: true
         });
         assert.deepEqual(requests, []);
-        console.log('PASS: store ZIP offline runtime, five rejection cases, edit retained, no direct write');
+        console.log('PASS: store ZIP offline runtime, automatic pairing recovery, rejection cases, edit retained, no direct write');
     } finally {
         await context.close();
     }

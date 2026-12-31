@@ -256,8 +256,10 @@
             const silentProbe = platformScope === 'chrome_page_runtime' && (['google_reconnect_required',
                 'google_profile_sign_in_required', 'account_mismatch'].includes(syncState?.reason) ||
                 syncState?.last_http_status === 401 || /failed to fetch|OAuth2|Google auth token/i.test(syncState?.last_error || ''));
-            if (!silentProbe && !optionsForRun.force && syncState?.status === 'failed' && syncState.retryable === false) {
-                return { ok: false, status: 'failed', reason: syncState.reason || 'non_retryable_failure' };
+            if (!optionsForRun.force && syncState?.status === 'failed' && syncState.retryable === false) {
+                const recoverable = autoMerge && syncState.reason === 'sync_device_not_paired'
+                    ? await api.canResumeDeviceSync?.(db, syncState) : silentProbe;
+                if (!recoverable) return { ok: false, status: 'failed', reason: syncState.reason || 'non_retryable_failure' };
             }
             if (!optionsForRun.force && !(autoMerge && syncState?.status === 'conflict') &&
                 !['connected', 'pending_retry', 'syncing', 'failed'].includes(syncState?.status)) {

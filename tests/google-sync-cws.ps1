@@ -34,19 +34,21 @@ try {
     Expect-Rejection 'without an isolated lab binding' { & $script -ControlledGateway }
     [IO.File]::WriteAllText($syncPath,$sync)
     if (Get-ChildItem -LiteralPath (Join-Path $tmp 'dist') -Filter '*.zip') { throw 'Unexpected output on refusal' }
-    $result = & $script -ControlledGateway | ConvertFrom-Json
+    $result = & $script -ControlledGateway -ReviewRevision1 | ConvertFrom-Json
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($result.zip)
     try {
         $m = Read-Entry 'manifest.json' | ConvertFrom-Json
         $pins = @($m.host_permissions | Where-Object { $_ -match '/sync/v1/' })
-        if ($m.version -ne '0.4.1' -or $m.name -cne 'TimeWhere' -or $m.key -or
+        if ($src.version -cne '0.4.1' -or $m.version -cne '0.4.1.1' -or $result.version -cne $m.version -or
+            $m.name -cne 'TimeWhere' -or $m.key -or
             $pins.Count -ne 1 -or $pins[0] -cne 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app/sync/v1/*' -or
             ($m.host_permissions -match 'localhost|127\.0\.0\.1|/upload/|timewhere-sync-041') -or
             ($archive.Entries.FullName -match 'desktop-bridge') -or
             $m.oauth2.client_id -eq $src.oauth2.client_id -or $m.oauth2.client_id -ne $result.cws_oauth_client_id -or
             ($m.oauth2.scopes -join ' ') -ne 'https://www.googleapis.com/auth/drive.appdata' -or
-            (Read-Entry 'shared/js/google-sync.js') -cne $sync) { throw 'Unexpected store content' }
+            (Read-Entry 'shared/js/google-sync.js') -cne $sync -or
+            (Read-Entry 'shared/js/sync-runtime-service.js') -cne [IO.File]::ReadAllText((Join-Path $root 'extension/shared/js/sync-runtime-service.js'))) { throw 'Unexpected store content' }
         'PASS: refused direct write, mismatched version and lab; store archive has one production pin and unchanged scope'
     } finally { $archive.Dispose() }
     if ($OfflineRuntime) {
