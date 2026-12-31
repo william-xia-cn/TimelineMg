@@ -106,10 +106,14 @@
     const TASKS_APPLIED_CHANNEL = 'timewhere-google-sync-tasks-applied';
 
     function notifyTasksApplied() {
+        notifyChromePages(TASKS_APPLIED_CHANNEL, 'tasks_applied');
+    }
+
+    function notifyChromePages(name, signal) {
         if (global.TimeWherePlatform?.name !== 'chrome-extension' || typeof global.BroadcastChannel !== 'function') return;
         try {
-            const channel = new global.BroadcastChannel(TASKS_APPLIED_CHANNEL);
-            try { channel.postMessage('tasks_applied'); } finally { channel.close(); }
+            const channel = new global.BroadcastChannel(name);
+            try { channel.postMessage(signal); } finally { channel.close(); }
         } catch (_) {
             // Sync has already applied the changes; a UI notification must not fail the sync.
         }
@@ -1177,6 +1181,7 @@
         const next = [normalized, ...list].slice(0, GOOGLE_SYNC_HISTORY_LIMIT);
         await setSettingValue(db, GOOGLE_SYNC_HISTORY_KEY, next);
         emitGoogleSyncEvent('timewhere-google-sync-history', { entry: normalized, history: next });
+        notifyChromePages('timewhere-chrome-sync-history', 'checked');
         return normalized;
     }
 
@@ -1839,6 +1844,21 @@
         return createDriveAppDataClient({ authAdapter });
     }
 
+    function isChromeSync() {
+        return global.TimeWherePlatform?.name === 'chrome-extension';
+    }
+
+    function syncFailure(code, retryable = false) {
+        return Object.assign(new Error(code), { code, retryable });
+    }
+
+    // The lock spans the final DB status update too. Never hold a Dexie transaction over network I/O.
+    function withChromeSyncLock(job) {
+        if (!isChromeSync() || (!global.document && !global.chrome?.runtime?.id)) return job(runAutoSync);
+        if (!global.navigator?.locks?.request) return Promise.reject(syncFailure('google_sync_lock_unavailable'));
+        return global.navigator.locks.request('timewhere-google-sync-v1', () => job(runAutoSync));
+    }
+
     function getPlatformSyncService() {
         const service = global.TimeWherePlatform?.name === 'desktop-electron'
             ? global.TimeWhereDesktopSyncService
@@ -1855,7 +1875,7 @@
             });
         }
         const driveClient = options.driveClient || createDefaultDriveClient();
-        return await maybeRunAutoSync(db, driveClient, options);
+        return await withChromeSyncLock(() => maybeRunAutoSync(db, driveClient, options));
     }
 
     let saveDebounceTimer = null;
@@ -1865,7 +1885,7 @@
         saveDebounceTimer = setTimeout(async () => {
             try {
                 const driveClient = driveClientFactory();
-                await maybeRunAutoSync(db, driveClient, { ...options, force: true });
+                await withChromeSyncLock(() => maybeRunAutoSync(db, driveClient, { ...options, force: true }));
             } catch (_) {
                 // Non-blocking background save sync. Status is persisted by maybeRunAutoSync.
             }
@@ -1878,7 +1898,7 @@
         if (service && !options.bypassPlatformSyncService && !options.bypassDesktopSyncService && typeof service.scheduleRun === 'function') {
             return service.scheduleRun({
                 reason: options.reason || 'local_write',
-                debounce_ms: options.debounce_ms ?? SAVE_DEBOUNCE_MS,
+                debounce_ms: options.debounce_ms,
                 force: true
             });
         }
@@ -2133,16 +2153,17 @@
         mergedCloudDocument,
         applyMergePlanToLocal,
         TASKS_APPLIED_CHANNEL,
-        runAutoSync,
+        withChromeSyncLock,
+        runAutoSync: (...args) => withChromeSyncLock(() => runAutoSync(...args)),
         shouldRunAutoSync,
-        maybeRunAutoSync,
+        maybeRunAutoSync: (...args) => withChromeSyncLock(() => maybeRunAutoSync(...args)),
         createDefaultDriveClient,
         runPageAutoSync,
         scheduleAutoSync,
         schedulePageAutoSync,
-        forceUploadLocalToCloud,
-        forceRestoreCloudToLocal,
-        resolveSyncConflicts
+        forceUploadLocalToCloud: (...args) => withChromeSyncLock(() => forceUploadLocalToCloud(...args)),
+        forceRestoreCloudToLocal: (...args) => withChromeSyncLock(() => forceRestoreCloudToLocal(...args)),
+        resolveSyncConflicts: (...args) => withChromeSyncLock(() => resolveSyncConflicts(...args))
     };
 
     global.TimeWhereGoogleSync = api;

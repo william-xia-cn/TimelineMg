@@ -110,6 +110,16 @@ function setupEventListeners() {
     window.addEventListener('timewhere-google-sync-state', () => {
         loadGoogleSyncStatus().catch(error => console.warn('刷新 Google 同步状态失败：', error));
     });
+    if (!isDesktopElectronPlatform()) {
+        if (typeof BroadcastChannel === 'function') {
+            const checked = new BroadcastChannel('timewhere-chrome-sync-history');
+            checked.onmessage = () => {
+                if (!googleSyncInProgress) loadGoogleSyncStatus().catch(() => {});
+                renderGoogleSyncHistory().catch(() => {});
+            };
+            window.addEventListener('pagehide', () => checked.close(), { once: true });
+        }
+    }
     window.addEventListener('timewhere-google-sync-history', () => {
         renderGoogleSyncHistory().catch(error => console.warn('刷新 Google 同步记录失败：', error));
     });
@@ -511,12 +521,13 @@ function getGoogleSyncFailureMessage(error = {}) {
     return message || '未知错误';
 }
 
-function formatGoogleSyncDateTime(value) {
+function formatGoogleSyncDateTime(value, withSeconds = false) {
     if (!value) return '暂无';
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return '暂无';
     const pad = number => String(number).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    const seconds = withSeconds ? ':' + pad(date.getSeconds()) : '';
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}${seconds}`;
 }
 
 async function getGoogleSyncAccountEmail() {
@@ -653,7 +664,7 @@ async function updateGoogleSyncServiceDisplay() {
     const el = document.getElementById('googleSyncAutoStatus');
     if (!el) return;
     if (!isDesktopElectronPlatform() || typeof globalThis.TimeWherePlatform?.sync?.getStatus !== 'function') {
-        el.textContent = '自动同步：已开启';
+        el.textContent = '自动同步：修改后 3 秒，前台每 30 秒，后台每 3 分钟';
         return;
     }
     try {
@@ -768,8 +779,9 @@ function renderGoogleSyncHistoryError(record = {}) {
 function renderGoogleSyncHistoryRecord(record = {}) {
     const status = escapeGoogleSyncText(formatGoogleSyncHistoryStatus(record));
     const counts = escapeGoogleSyncText(formatGoogleSyncHistoryCounts(record));
-    const started = escapeGoogleSyncText(formatGoogleSyncDateTime(record.started_at));
-    const finished = escapeGoogleSyncText(formatGoogleSyncDateTime(record.finished_at));
+    const showSeconds = !isDesktopElectronPlatform();
+    const started = escapeGoogleSyncText(formatGoogleSyncDateTime(record.started_at, showSeconds));
+    const finished = escapeGoogleSyncText(formatGoogleSyncDateTime(record.finished_at, showSeconds));
     const trigger = escapeGoogleSyncText(record.trigger || 'unknown');
     const duration = escapeGoogleSyncText(formatGoogleSyncDuration(record.duration_ms));
     const cloudUpdated = escapeGoogleSyncText(formatGoogleSyncDateTime(record.cloud_updated_at));

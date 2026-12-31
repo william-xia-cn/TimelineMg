@@ -8,7 +8,7 @@ const { chromium } = require(process.env.TIMEWHERE_PLAYWRIGHT_MODULE || 'playwri
 const chrome = process.env.TIMEWHERE_CHROMIUM || chromium.executablePath();
 const extension = path.resolve(__dirname, '..', 'extension');
 const tempRoot = fs.realpathSync(os.tmpdir());
-const cadence = 3 * 60 * 1000;
+const cadence = 30 * 1000;
 const initialTitle = 'Synthetic sync acceptance task';
 const editedTitle = 'Synthetic sync acceptance task (edited)';
 
@@ -31,7 +31,11 @@ const editedTitle = 'Synthetic sync acceptance task (edited)';
             return route.abort();
         });
         const worker = context.serviceWorkers()[0] ||
-            await context.waitForEvent('serviceworker', { timeout: 10000 });
+            await context.waitForEvent('serviceworker', { timeout: 60000 });
+        assert.equal(await worker.evaluate(async () => {
+            const alarm = await chrome.alarms.get(TimeWhereSyncRuntimeService.CHROME_ALARM);
+            return alarm?.periodInMinutes;
+        }), 3);
         const plannerUrl = 'chrome-extension://' + new URL(worker.url()).host + '/pages/tasks/tasks.html';
         const planner = await context.newPage();
         const syncPage = await context.newPage();
@@ -53,7 +57,7 @@ const editedTitle = 'Synthetic sync acceptance task (edited)';
             TaskApp.refresh = async () => { globalThis.refreshes++; return refresh(); };
         });
         const baseTime = new Date('2026-12-19T00:00:00Z');
-        await syncPage.clock.install({ time: baseTime });
+        await syncPage.clock.install({ time: new Date(+baseTime - 120000) });
         await syncPage.clock.pauseAt(new Date(+baseTime + 100));
         await syncPage.goto(plannerUrl, { waitUntil: 'domcontentloaded' });
         for (let i = 0; i < 200; i++) {
@@ -104,7 +108,7 @@ const editedTitle = 'Synthetic sync acceptance task (edited)';
             api.createDefaultDriveClient = () => syntheticDrive.client;
             await api.clearGoogleSyncHistory(db);
             await api.saveGoogleSyncState(db, { status: 'connected' });
-            return TimeWhereSyncRuntimeService.DEFAULT_INTERVAL_MS;
+            return TimeWhereSyncRuntimeService.CHROME_FOREGROUND_MS;
         });
         assert.equal(actualCadence, cadence);
         const inspect = () => syncPage.evaluate(() => syntheticDrive.inspect());
@@ -125,7 +129,7 @@ const editedTitle = 'Synthetic sync acceptance task (edited)';
         const startedRuns = baseline.history.length;
         const untilInterval = await syncPage.evaluate(async () =>
             new Date((await TimeWhereChromeSyncService.getStatus()).service_started_at).getTime() +
-            TimeWhereSyncRuntimeService.DEFAULT_INTERVAL_MS - Date.now());
+            TimeWhereSyncRuntimeService.CHROME_FOREGROUND_MS - Date.now());
         assert.ok(untilInterval <= cadence && untilInterval > cadence - 1000);
         await syncPage.evaluate(title => syntheticDrive.publish(title), initialTitle);
         await syncPage.clock.fastForward(untilInterval - 1);
@@ -153,9 +157,79 @@ const editedTitle = 'Synthetic sync acceptance task (edited)';
             assert.deepEqual(idle.cloudMarker, deleted.cloudMarker);
         }
         assert.equal(await planner.evaluate(() => refreshes), 3);
+        // Coincident return-to-page triggers share the same lock and the same persisted check.
+        await syncPage.clock.fastForward(12000);
+        const beforeFocus = (await inspect()).downloads;
+        await syncPage.evaluate(() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new Event('focus'));
+        });
+        await atNextRun(startedRuns + 7, 'visibility_visible', 'up_to_date', 1);
+        assert.equal((await inspect()).downloads, beforeFocus + 1);
+        // Playwright's clock is shared by every tab in this context.
+        await syncPage.clock.resume();
+        // Synchronize page and worker clocks before measuring actual elapsed time.
+        await syncPage.clock.setSystemTime(new Date());
+        await planner.close();
+        const a = syncPage, b = await context.newPage();
+        b.on('pageerror', error => errors.push(error.message));
+        await a.evaluate(() => TimeWhereGoogleSync.saveGoogleSyncState(TimeWhereDB, {
+            last_run_at: new Date().toISOString()
+        }));
+        await b.goto(plannerUrl, { waitUntil: 'domcontentloaded' });
+        await b.evaluate(async () => {
+            const api = TimeWhereGoogleSync;
+            const head = await api.buildLocalSyncDocument(TimeWhereDB, { device_id: 'synthetic-cloud' });
+            api.createDefaultDriveClient = () => ({ async downloadJsonFile() { return structuredClone(head); } });
+        });
+        await b.waitForFunction(async () => {
+            const state = await TimeWhereChromeSyncService.getStatus();
+            return state.started && !state.running && !state.queued;
+        });
+        await a.evaluate(() => TimeWhereGoogleSync.saveGoogleSyncState(TimeWhereDB, {
+            last_run_at: new Date(Date.now() - 31000).toISOString()
+        }));
+        const ticks = await Promise.all([a, b].map(page => page.evaluate(() =>
+            TimeWhereChromeSyncService.requestRun({ reason: 'interval' }))));
+        assert.equal(ticks.filter(tick => tick.reason === 'already_checked').length, 1);
+        assert.equal(ticks.filter(tick => tick.status === 'up_to_date').length, 1);
+        // Exercise real MV3 message delivery and Web Locks with the network disabled.
+        // The extension must not rely on the last editing page staying alive.
+        const syncWorker = context.serviceWorkers()[0];
+        const workerReady = await syncWorker.evaluate(async () => {
+            const db = TimeWhereDB;
+            const api = TimeWhereGoogleSync;
+            const head = await api.buildLocalSyncDocument(db, { device_id: 'synthetic-background' });
+            globalThis.workerChecks = [];
+            api.createDefaultDriveClient = () => ({
+                async downloadJsonFile() {
+                    const locks = await navigator.locks.query();
+                    workerChecks.push({ time: Date.now(), locked: locks.held.some(l => l.name === 'timewhere-google-sync-v1') });
+                    return structuredClone(head);
+                },
+                async uploadJsonFile() { throw Error('unexpected write'); }
+            });
+            const dbInfo = (await indexedDB.databases()).find(x => x.name === 'TimeWhere');
+            return dbInfo.version === db.db.verno * 10;
+        });
+        assert.equal(workerReady, true);
+        await a.evaluate(() => TimeWhereGoogleSync.schedulePageAutoSync(TimeWhereDB));
+        await new Promise(resolve => setTimeout(resolve, 800));
+        const editTime = await b.evaluate(() => {
+            TimeWhereGoogleSync.schedulePageAutoSync(TimeWhereDB);
+            return Date.now();
+        });
+        await a.close();
+        await b.close();
+        await new Promise(resolve => setTimeout(resolve, 4200));
+        const checks = await syncWorker.evaluate(() => workerChecks);
+        assert.equal(checks.length, 1);
+        assert.equal(checks[0].locked, true);
+        assert.ok(checks[0].time - editTime >= 2990);
         assert.deepEqual(errors, []);
         assert.deepEqual(externalRequests, []);
         console.log(JSON.stringify({
+            backgroundMinutes: 3, closedPageWriteMs: checks[0].time - editTime, workerReads: checks.length,
             result: 'PASS', cadence_ms: cadence, clock: 'virtual',
             startupRuns: startedRuns, intervalRuns: 6, plannerRefreshes: 3, idleIntervals: 3, tombstonesRetained: true,
             syntheticUploads: 0, externalRequests: 0

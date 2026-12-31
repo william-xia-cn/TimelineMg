@@ -179,7 +179,62 @@ function read(relPath) {
     return fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
 }
 
+async function chromeCadence() {
+    const db = new FakeDB();
+    const account = db.settings.google_sync_state = { status: 'connected' };
+    const realNow = Date.now;
+    let now = realNow();
+    const calls = [];
+    let tail = Promise.resolve();
+    const api = {
+        getGoogleSyncState: GoogleSync.getGoogleSyncState,
+        withChromeSyncLock(job) {
+            tail = tail.then(() => job(async (_db, _client, options) => {
+                calls.push(options.sync_trigger);
+                account.last_run_at = new Date(now).toISOString();
+                return { status: 'up_to_date' };
+            }));
+            return tail;
+        }
+    };
+    const create = () => SyncRuntimeService.createSyncRuntimeService({
+        platform_scope: 'chrome_page_runtime', db, api, driveClientFactory: () => ({})
+    });
+    const a = create(), b = create();
+    try {
+        Date.now = () => now;
+        const tick = (service, reason) => service.requestRun({ reason });
+        await Promise.all([tick(a, 'page_open'), tick(b, 'page_startup')]);
+        now += 29999;
+        await tick(b, 'interval');
+        assertEqual('Chrome starts only one check before 30 seconds', calls, ['page_open']);
+        now++;
+        await Promise.all([tick(a, 'interval'), tick(b, 'interval')]);
+        now += 12000;
+        await Promise.all([tick(b, 'visibility_visible'), tick(a, 'window_focus')]);
+        assertEqual('Foreground checks align across tabs and returning checks immediately', calls,
+            ['page_open', 'interval', 'visibility_visible']);
+        now += 170000;
+        await tick(b, 'background_alarm');
+        now += 10000;
+        await Promise.all([tick(a, 'background_alarm'), tick(b, 'interval')]);
+        assertEqual('Stale alarm skipped and coincident 180s wake runs once', calls.slice(3), ['background_alarm']);
+        await a.requestRun({ reason: 'local_write', force: true, writtenAt: now - 1 });
+        await b.requestRun({ reason: 'local_write', force: true, writtenAt: now + 1 });
+        await a.requestRun({ reason: 'manual_sync', force: true });
+        assertEqual('Skip only already covered edits; keep later edits and manual sync', calls.slice(4),
+            ['local_write', 'manual_sync']);
+        const scheduled = a.scheduleRun();
+        assertEqual('Chrome local changes debounce for three seconds', Date.parse(scheduled.next_run_at) - now, 3000);
+    } finally {
+        Date.now = realNow;
+        a.stop();
+        b.stop();
+    }
+}
+
 async function run() {
+    await chromeCadence();
     console.log('\nTimeWhere Google data sync tests\n' + '='.repeat(42));
 
     const fakeDb = new FakeDB();
@@ -519,10 +574,14 @@ async function run() {
         assert('pull-only sync applies the deletion and preserves its marker', !(await db.db.tasks.get('remote-task'))
             && Boolean((await GoogleSync.readSyncTombstones(db))[cloudTask.key]));
         await GoogleSync.runAutoSync(db, drive, { device_id: 'device-a' });
-        assertEqual('Planner notifications occur only for applied task changes', notices,
+        assertEqual('Planner notifications occur only for applied task changes',
+            notices.filter(([name]) => name === GoogleSync.TASKS_APPLIED_CHANNEL),
             Array.from({ length: 2 }, () => [GoogleSync.TASKS_APPLIED_CHANNEL, 'tasks_applied']));
+        assertEqual('All three checks notify settings without sending history data',
+            notices.filter(([name]) => name === 'timewhere-chrome-sync-history'),
+            Array.from({ length: 3 }, () => ['timewhere-chrome-sync-history', 'checked']));
         assertEqual('pull-only sync and the next idle run never upload', drive.state.uploads.length, 0);
-        assertEqual('sync sends and closes each transient channel', closed, 2);
+        assertEqual('sync sends and closes each transient channel', closed, 5);
     } finally {
         globalThis.TimeWherePlatform = previousChromePlatform;
         globalThis.BroadcastChannel = previousChannel;
@@ -1051,7 +1110,7 @@ async function run() {
         ].every(file => read(file).includes('runPageAutoSync(TimeWhereDB)')));
     assert('DB write paths mark Google sync dirty metadata', dbScript.includes('markGoogleSyncDirty') && dbScript.includes('markEntityDirty'));
     assert('DB delete paths mark Google sync tombstones', dbScript.includes('markGoogleSyncDeleted') && dbScript.includes('markEntityDeleted'));
-    assert('DB write/delete sync scheduling uses shared 3-minute debounce default without local 30-second override',
+    assert('DB write/delete sync scheduling delegates cadence to the platform runtime',
         dbScript.includes('api.schedulePageAutoSync(this);')
         && !dbScript.includes('debounce_ms: 30 * 1000'));
     assert('DB updateTask can preserve user updated_at for derived Arrange writes',

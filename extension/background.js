@@ -5,6 +5,8 @@
  */
 
 importScripts('shared/js/scheduling.js', 'shared/js/reminders.js');
+importScripts('shared/js/dexie.js', 'shared/js/db.js', 'shared/js/platform.js',
+    'shared/js/google-sync.js', 'shared/js/sync-runtime-service.js', 'shared/js/chrome-sync-service.js');
 
 const TASK_REMINDER_ALARM = 'timewhere-task-reminder-tick';
 const TASK_REMINDER_SENT_KEY = 'timewhere_task_reminder_sent';

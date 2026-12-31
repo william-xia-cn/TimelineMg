@@ -2098,5 +2098,6 @@ const TimeWhereDB = {
     }
 };
 
-window.TimeWhereDB = TimeWhereDB;
+if (typeof window !== 'undefined') window.TimeWhereDB = TimeWhereDB;
+else globalThis.TimeWhereDB = TimeWhereDB;
 
