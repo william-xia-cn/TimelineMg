@@ -412,8 +412,27 @@ async function chromeReliability() {
             methods.push(opts.method || 'GET');
             return opts.method === 'PATCH' ? Response.json({}, { status: 401 }) : Response.json({ files: [{ id: 'fixture' }] });
         } });
-        await check.rejects(rejected.uploadJsonFile(api.SYNC_FILE_NAME, {}), { code: 'google_write_auth_retry' });
+        await check.rejects(rejected.uploadJsonFile(api.SYNC_FILE_NAME, {}), { code: 'sync_gateway_required' });
+        check.deepEqual(methods, []);
+        await check.rejects(rejected.uploadJsonFile(api.SNAPSHOT_FILE_NAME, {}), { code: 'google_write_auth_retry' });
         check.deepEqual(methods, ['GET', 'PATCH']);
+        const production = 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app';
+        const isolated = 'https://timewhere-sync-041-541406150907.asia-east1.run.app';
+        const hosts = [];
+        const context = { URL, chrome: { runtime: { id: 'fixture', getManifest: () => ({ host_permissions: hosts }) } } };
+        require('node:vm').runInNewContext(read('extension/shared/js/platform.js'), context);
+        const pin = () => context.TimeWherePlatform.syncGateway;
+        check.equal(pin(), null);
+        hosts.push('https://wrong.invalid/sync/v1/*');
+        check.throws(pin, /invalid_sync_gateway/);
+        hosts[0] = isolated + '/sync/v1/*';
+        global.TimeWherePlatform.syncGateway = pin();
+        check.throws(() => api.createDriveAppDataClient({ authAdapter: auth }), { code: 'sync_gateway_required' });
+        hosts.push(production + '/sync/v1/*');
+        check.throws(pin, /invalid_sync_gateway/);
+        hosts.shift();
+        global.TimeWherePlatform.syncGateway = pin();
+        check.equal(global.TimeWherePlatform.syncGateway.origin, production);
         for (const change of [{ id: 'replacement' }, { modifiedTime: 'changed' }, { version: '9007199254740993' }]) {
             let file = { id: 'initial', modifiedTime: 'initial', version: '9007199254740992' };
             const swapped = api.createDriveAppDataClient({ authAdapter: auth, fetchImpl: async (url, opts) => {
@@ -425,6 +444,7 @@ async function chromeReliability() {
             file = { ...file, ...change };
             await check.rejects(swapped.uploadJsonFile(api.SYNC_FILE_NAME, {}), { code: 'cloud_changed_during_sync' });
         }
+        delete global.TimeWherePlatform.syncGateway;
         const legacy = await setup();
         legacy.db.settings.google_sync_account_key = null;
         const profile = { getAccountInfo: async () => ({ account_key: 'fixture', email: 'student@example.invalid' }) };

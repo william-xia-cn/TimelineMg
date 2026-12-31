@@ -71,7 +71,10 @@
                 const hosts = chromeRef.runtime.getManifest?.().host_permissions || [];
                 const pins = hosts.filter(host => host.endsWith('/sync/v1/*'));
                 if (!pins.length) return null;
-                if (pins.length !== 1 || !/^https:\/\/[\w.-]+\/sync\/v1\/\*$/.test(pins[0])) {
+                if (pins.length !== 1 || ![
+                    'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app/sync/v1/*',
+                    'https://timewhere-sync-041-541406150907.asia-east1.run.app/sync/v1/*'
+                ].includes(pins[0])) {
                     throw new Error('invalid_sync_gateway');
                 }
                 return { origin: new URL(pins[0]).origin, extension: chromeRef.runtime.id };

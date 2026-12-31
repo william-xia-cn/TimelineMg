@@ -148,7 +148,13 @@ npm run package:cws -- -Version 0.4.1 -ControlledGateway
 
 ### 2.4 少量可信测试者本地包
 
-0.4.1 的本机隔离试点使用已核验的固定解包目录，参见[验收记录](release/CHROME_041_SYNC_LOCAL_ACCEPTANCE.md)。不要用普通本地包或商店 ZIP 覆盖它。以下普通解包命令只适用于历史非网关版本：
+0.4.1 隔离试点使用已核验的固定解包目录，参见[验收记录](release/CHROME_041_SYNC_LOCAL_ACCEPTANCE.md)。不要用普通本地包或商店 ZIP 覆盖它。0.4.1 本机包必须指定 `-ControlledGateway`，未指定时拒绝打包；直接加载源码也不能上传正式同步文件。
+
+- 隔离包：`npm run package:local -- -Version 0.4.1 -ControlledGateway -IsolatedSyncId <已核验的隔离标识>`。不得省略隔离参数，传空值会被拒绝。
+- 正式网关包：`npm run package:local -- -Version 0.4.1 -ControlledGateway`。仅构建，不自动登记、安装或授权。安装脚本默认只接受隔离包；`-AllowProductionSync` 仅选择正式渠道，仍须满足上面的切换条件，不能跳过校验。两种包必须匹配各自的唯一网关、文件标记和版本，不保留显式 Drive 上传路径权限。
+- 回归：`tests/google-sync-packaging.ps1` 在临时目录核对打包与安装；加 `-OfflineRuntime` 后用离线 Chromium 分别加载两种包，需要先编译本地 Cloud MCP 和测试替身。不会切换固定目录。旧客户端仍能直写，不能与受控包混写。
+
+以下普通解包命令只适用于历史非网关版本：
 
 ```powershell
 npm run package:local
@@ -168,7 +174,7 @@ ogdjmelmfkfahppahhkkggdejjainbnd
 
 ## 三、打包扩展
 
-### 3.1 打包步骤
+### 3.1 历史打包步骤（不适用于 0.4.1）
 
 1. 打开 Chrome，访问 `chrome://extensions/`
 2. 开启 **开发者模式**

@@ -1,4 +1,4 @@
-# 安装已验收的解包版。固定路径与版本无关；正式同步包须显式指定。
+# Keep this script ASCII for Windows PowerShell 5.1. Production requires explicit opt-in.
 param(
     [Parameter(Mandatory)][string]$Zip,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
@@ -28,24 +28,16 @@ function Get-VerifiedManifest([string]$Folder) {
     if ($id -cne 'ogdjmelmfkfahppahhkkggdejjainbnd') { throw 'Unexpected unpacked extension identity' }
     return $manifest
 }
-function Assert-Isolated([string]$Folder, $manifest) {
-    $sync = [IO.File]::ReadAllText((Join-Path $Folder 'shared/js/google-sync.js'))
-    if ($manifest.name -cne 'TimeWhere - Gateway Isolated' -or !$manifest.key -or
-        $manifest.host_permissions -cnotcontains 'https://timewhere-sync-041-541406150907.asia-east1.run.app/sync/v1/*' -or
-        $sync -cnotmatch "const ISOLATED_SYNC_ID = '[0-9a-f]{32}';") {
-        throw 'Expected an isolated gateway build'
-    }
-}
 $previous = if (Test-Path -LiteralPath $target) { Get-VerifiedManifest $target }
 $stage = Join-Path $base ('.install-' + [guid]::NewGuid().ToString('N'))
 $next = Join-Path $stage 'extension'
 Expand-Archive -LiteralPath $archive -DestinationPath $stage
 $manifest = Get-VerifiedManifest $next
-if (!$AllowProductionSync) { Assert-Isolated $next $manifest }
+& (Join-Path $PSScriptRoot 'verify-unpacked-gateway.ps1') -Folder $next -Production:$AllowProductionSync
 if ($previous -and $manifest.key -cne $previous.key) { throw 'Extension identity changed' }
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $Sha256) { throw 'Archive changed' }
 
-# 同卷切换，保留上次安装供回退，不合并新旧包中的文件。
+# Swap on the same volume; keep the previous installation intact.
 $backup = Join-Path $stage 'previous'
 if ($previous) { Move-Item -LiteralPath $target -Destination $backup }
 try {

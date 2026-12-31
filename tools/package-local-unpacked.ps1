@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.3.1",
+    [string]$Version,
     [switch]$ControlledGateway,
     [string]$IsolatedSyncId,
     [string]$ExpectedExtensionId = "ogdjmelmfkfahppahhkkggdejjainbnd",
@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($IsolatedSyncId -and (!$ControlledGateway -or $IsolatedSyncId -cnotmatch '^[a-f0-9]{32}$')) {
+if ($PSBoundParameters.ContainsKey('IsolatedSyncId') -and (!$ControlledGateway -or $IsolatedSyncId -cnotmatch '^[a-f0-9]{32}\z')) {
     throw "An isolated build requires a valid gateway lab ID"
 }
 
@@ -56,22 +56,27 @@ if (-not (Test-Path -LiteralPath $extensionRoot)) {
     throw "Missing extension directory: $extensionRoot"
 }
 
+$source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $extensionRoot 'manifest.json') | ConvertFrom-Json
+if (!$Version) { $Version = $source.version }
+if ($Version -cne $source.version -or $Version -notmatch '^\d+(\.\d+){1,3}\z') {
+    throw 'Expected the source manifest version'
+}
+if ($Version -eq '0.4.1' -and !$ControlledGateway) {
+    throw '0.4.1 requires -ControlledGateway; refusing a direct-write unpacked build'
+}
+if ($ControlledGateway -and $Version -ne '0.4.1') { throw 'Unsupported controlled version' }
+
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $variant = if ($ControlledGateway) { "gateway-local-unpacked" } else { "local-unpacked" }
-$stage = Join-Path $tmpRoot "$variant-$Version-$stamp"
+$stage = Join-Path $tmpRoot ($variant + '-' + [IO.Path]::GetRandomFileName())
 $stageExtension = Join-Path $stage "extension"
 $zipPath = Join-Path $distRoot "TimeWhere-$Version-$variant-$stamp.zip"
 
-if (Test-Path -LiteralPath $stage) {
-    $tmpResolved = (Resolve-Path -LiteralPath $tmpRoot).Path
-    $stageResolved = (Resolve-Path -LiteralPath $stage).Path
-    if (-not $stageResolved.StartsWith($tmpResolved)) {
-        throw "Refusing to remove outside .tmp: $stageResolved"
-    }
-    Remove-Item -LiteralPath $stageResolved -Recurse -Force
+if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $zipPath)) {
+    throw 'Unpacked package already exists for this timestamp'
 }
 
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -95,27 +100,24 @@ if ($actualExtensionId -ne $ExpectedExtensionId) {
 }
 
 if ($ControlledGateway) {
-    if ($Version -ne '0.4.1' -or ($manifest.host_permissions -match '/sync/v1/\*$')) {
+    if ($manifest.name -cne 'TimeWhere' -or ($manifest.host_permissions -match '/sync/v1/')) {
         throw "Expected an unpinned 0.4.1 source manifest"
     }
+    $manifest.host_permissions = @($manifest.host_permissions | Where-Object { $_ -notlike 'https://www.googleapis.com/upload/*' })
+    $syncFile = Join-Path $stageExtension 'shared/js/google-sync.js'
+    $js = [IO.File]::ReadAllText($syncFile)
+    $marker = "const ISOLATED_SYNC_ID = '';"
+    if (!$js.Contains($marker)) { throw 'Expected an unbound sync module' }
     if ($IsolatedSyncId) {
-        $manifest.host_permissions = @($manifest.host_permissions | Where-Object { $_ -notlike 'https://www.googleapis.com/upload/*' })
         $manifest.host_permissions += 'https://timewhere-sync-041-541406150907.asia-east1.run.app/sync/v1/*'
         $manifest.name = 'TimeWhere - Gateway Isolated'
-        $syncFile = Join-Path $stageExtension "shared/js/google-sync.js"
-        $js = [IO.File]::ReadAllText($syncFile)
-        $marker = "const ISOLATED_SYNC_ID = '';"
-        if (!$js.Contains($marker)) { throw "Missing isolated build marker" }
         [IO.File]::WriteAllText($syncFile, $js.Replace($marker,"const ISOLATED_SYNC_ID = '$IsolatedSyncId';"), [Text.UTF8Encoding]::new($false))
     } else {
         $manifest.host_permissions += 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app/sync/v1/*'
         $manifest.name = 'TimeWhere - Gateway Test'
     }
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 32), [Text.UTF8Encoding]::new($false))
-}
-
-if (Test-Path -LiteralPath $zipPath) {
-    Remove-Item -LiteralPath $zipPath -Force
+    & (Join-Path $PSScriptRoot 'verify-unpacked-gateway.ps1') -Folder $stageExtension -Production:(!$IsolatedSyncId)
 }
 
 Compress-Archive -Path $stageExtension -DestinationPath $zipPath

@@ -1117,8 +1117,9 @@
     function createDriveAppDataClient({ authAdapter, fetchImpl = global.fetch, request_timeout_ms = DEFAULT_DRIVE_REQUEST_TIMEOUT_MS,
         accountDb = isChromeSync() ? global.TimeWhereDB : null } = {}) {
         const gateway = isChromeSync() && global.TimeWherePlatform.syncGateway;
-        if (ISOLATED_SYNC_ID && (!/^[a-f0-9]{32}$/.test(ISOLATED_SYNC_ID) ||
-            gateway?.origin !== 'https://timewhere-sync-041-541406150907.asia-east1.run.app')) {
+        const isolatedGateway = gateway?.origin === 'https://timewhere-sync-041-541406150907.asia-east1.run.app';
+        if (isolatedGateway !== Boolean(ISOLATED_SYNC_ID) ||
+            (ISOLATED_SYNC_ID && !/^[a-f0-9]{32}$/.test(ISOLATED_SYNC_ID))) {
             throw syncFailure('sync_gateway_required');
         }
         if (!authAdapter) throw new Error('authAdapter is required');
@@ -1223,6 +1224,11 @@
 
         let lastSyncFile;
         async function uploadJsonFile(name, json, context) {
+            // Loading the unpackaged source must not re-enable direct snapshot writes.
+            if (name === SYNC_FILE_NAME && !gateway &&
+                (isChromeSync() || global.location?.protocol === 'chrome-extension:')) {
+                throw syncFailure('sync_gateway_required');
+            }
             const existing = await findJsonFile(name);
             if (existing?.status === 'not_configured') return existing;
             if (isChromeSync() && name === SYNC_FILE_NAME && lastSyncFile !== undefined &&

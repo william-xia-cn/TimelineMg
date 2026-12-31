@@ -13,11 +13,10 @@ const initialTitle = 'Synthetic sync acceptance task';
 const editedTitle = 'Synthetic sync acceptance task (edited)';
 const mergeOnly = process.argv.includes('--merge-only');
 const packaged = process.argv.includes('--gateway-package');
-const controlled = packaged || process.argv.includes('--controlled');
 const lab = packaged && fs.readFileSync(path.join(extension, 'shared/js/google-sync.js'), 'utf8')
     .match(/const ISOLATED_SYNC_ID = '([a-f0-9]{32})'/)?.[1];
 const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app' :
-    packaged ? 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app' : 'https://synthetic.invalid';
+    'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app';
 
 (async () => {
     const profile = fs.mkdtempSync(path.join(tempRoot, 'timewhere-unpacked-sync-'));
@@ -28,12 +27,13 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
             const manifest = JSON.parse(fs.readFileSync(path.join(candidate, 'manifest.json'), 'utf8'));
             assert.equal(manifest.name, lab ? 'TimeWhere - Gateway Isolated' : 'TimeWhere - Gateway Test');
             assert.deepEqual(manifest.host_permissions.filter(host => host.endsWith('/sync/v1/*')), [origin + '/sync/v1/*']);
-        } else if (controlled) {
+        } else {
             candidate = path.join(profile, 'candidate');
             fs.cpSync(extension, candidate, { recursive: true });
             const file = path.join(candidate, 'manifest.json');
             const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
             assert.ok(!manifest.host_permissions.some(host => host.endsWith('/sync/v1/*')));
+            manifest.host_permissions = manifest.host_permissions.filter(host => !host.includes('/upload/'));
             manifest.host_permissions.push(origin + '/sync/v1/*');
             fs.writeFileSync(file, JSON.stringify(manifest));
         }
@@ -202,7 +202,6 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
         const plannerChecks = mergeOnly ? { planner: 'not run' } : await verifyPlanner();
         const settingsUrl = plannerUrl.replace('tasks/tasks.html', 'settings/settings.html');
         let active = 0, peak = 0, reads = 0, uploads = 0, remote;
-        const changes = [];
         const seed = await context.newPage();
         await seed.addInitScript(() => {
             const idle = async () => ({ status: 'idle' });
@@ -235,7 +234,7 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
             assert.deepEqual(protectedReads, [1, 'isolated_file_missing', 'isolated_sync_only', 'isolated_sync_only']);
         }
         let gateway, enrollment;
-        if (controlled) {
+        {
             const build = process.env.TIMEWHERE_MCP_TEST_BUILD || path.resolve(__dirname, '../services/cloud-mcp/build');
             const { ChromeSync } = require(path.join(build, 'src/chrome-sync.js'));
             const { FirestoreWriteJournal } = require(path.join(build, 'src/write-journal.js'));
@@ -273,15 +272,8 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
                 peak = Math.max(peak, active);
                 try {
                     await new Promise(resolve => setTimeout(resolve, 15));
-                    if (method === 'PATCH') {
-                        assert.ok(!controlled, 'controlled Chrome must never PATCH Drive');
-                        uploads++;
-                        const incoming = JSON.parse(body);
-                        changes.push(Object.keys(incoming.entities).filter(k => remote.entities[k]?.hash !== incoming.entities[k].hash));
-                        remote = incoming;
-                        return { id: 'fixture' };
-                    }
-                    if (method === 'POST' && controlled) {
+                    assert.notEqual(method, 'PATCH', 'controlled Chrome must never PATCH Drive');
+                    if (method === 'POST') {
                         assert.equal(url, origin + '/sync/v1/commit');
                         const request = JSON.parse(body);
                         if (lab) {
@@ -330,7 +322,7 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
                 return s.started && s.last_completed_at && !s.running && !s.queued;
             });
             assert.equal(await page.evaluate(() => chrome.runtime.getManifest().version), '0.4.1');
-            if (controlled) assert.deepEqual(await page.evaluate(() => TimeWhereGoogleSync.prepareSyncDevice()), enrollment);
+            assert.deepEqual(await page.evaluate(() => TimeWhereGoogleSync.prepareSyncDevice()), enrollment);
         }
         const connect = a.locator('#connectGoogleSyncBtn');
         const disconnect = a.locator('#disconnectGoogleSyncBtn');
@@ -403,7 +395,7 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
         assert.equal(await a.evaluate(async () => (await TimeWhereDB.getSetting('google_sync_conflicts')).length), 0);
         assert.ok(await a.evaluate(async () => (await TimeWhereDB.getSetting('google_sync_recovery')).some(x => x.record.duration === 101)));
         assert.equal(await a.evaluate(async () => (await TimeWhereChromeSyncService.getStatus()).paused), false);
-        assert.equal(uploads, 0, JSON.stringify(changes));
+        assert.equal(uploads, 0);
         await disconnect.click();
         await connect.waitFor({ state: 'visible' });
         await settle(a);
@@ -503,7 +495,7 @@ const origin = lab ? 'https://timewhere-sync-041-541406150907.asia-east1.run.app
         assert.ok(checks[0].time - editTime >= 2990);
         console.log(JSON.stringify({
             backgroundMinutes: 3, closedPageWriteMs: checks[0].time - editTime, workerReads: checks.length,
-            result: 'PASS', controlled, packaged, ...plannerChecks, externalRequests: 0, peakConcurrentRequests: peak,
+            result: 'PASS', controlled: true, packaged, ...plannerChecks, externalRequests: 0, peakConcurrentRequests: peak,
             silentRecovery: true, profileSignInRecovery: true, reconnect: true, legacyReconciled: true,
             fieldMerge: true, missingProtected: true, deleteProtected: true, manualConflictUI: false,
             wrongOwnerBlocked: true, syntheticUploads: uploads, edit
