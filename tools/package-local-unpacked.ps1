@@ -1,10 +1,15 @@
 param(
     [string]$Version = "0.3.1",
+    [switch]$ControlledGateway,
+    [string]$IsolatedSyncId,
     [string]$ExpectedExtensionId = "ogdjmelmfkfahppahhkkggdejjainbnd",
     [string]$ExpectedOAuthClientId = "541406150907-rj6d6npl4dnoqcfiaol68tqh8chbpdpg.apps.googleusercontent.com"
 )
 
 $ErrorActionPreference = "Stop"
+if ($IsolatedSyncId -and (!$ControlledGateway -or $IsolatedSyncId -cnotmatch '^[a-f0-9]{32}$')) {
+    throw "An isolated build requires a valid gateway lab ID"
+}
 
 function Get-ExtensionIdFromManifestKey {
     param([string]$ManifestKey)
@@ -55,9 +60,10 @@ New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$stage = Join-Path $tmpRoot "local-unpacked-$Version-$stamp"
+$variant = if ($ControlledGateway) { "gateway-local-unpacked" } else { "local-unpacked" }
+$stage = Join-Path $tmpRoot "$variant-$Version-$stamp"
 $stageExtension = Join-Path $stage "extension"
-$zipPath = Join-Path $distRoot "TimeWhere-$Version-local-unpacked-$stamp.zip"
+$zipPath = Join-Path $distRoot "TimeWhere-$Version-$variant-$stamp.zip"
 
 if (Test-Path -LiteralPath $stage) {
     $tmpResolved = (Resolve-Path -LiteralPath $tmpRoot).Path
@@ -86,6 +92,26 @@ if ($manifest.oauth2.client_id -ne $ExpectedOAuthClientId) {
 $actualExtensionId = Get-ExtensionIdFromManifestKey $manifest.key
 if ($actualExtensionId -ne $ExpectedExtensionId) {
     throw "manifest.key derives $actualExtensionId, expected $ExpectedExtensionId"
+}
+
+if ($ControlledGateway) {
+    if ($Version -ne '0.4.1' -or ($manifest.host_permissions -match '/sync/v1/\*$')) {
+        throw "Expected an unpinned 0.4.1 source manifest"
+    }
+    if ($IsolatedSyncId) {
+        $manifest.host_permissions = @($manifest.host_permissions | Where-Object { $_ -notlike 'https://www.googleapis.com/upload/*' })
+        $manifest.host_permissions += 'https://timewhere-sync-041-541406150907.asia-east1.run.app/sync/v1/*'
+        $manifest.name = 'TimeWhere - Gateway Isolated'
+        $syncFile = Join-Path $stageExtension "shared/js/google-sync.js"
+        $js = [IO.File]::ReadAllText($syncFile)
+        $marker = "const ISOLATED_SYNC_ID = '';"
+        if (!$js.Contains($marker)) { throw "Missing isolated build marker" }
+        [IO.File]::WriteAllText($syncFile, $js.Replace($marker,"const ISOLATED_SYNC_ID = '$IsolatedSyncId';"), [Text.UTF8Encoding]::new($false))
+    } else {
+        $manifest.host_permissions += 'https://timewhere-cloud-mcp-541406150907.asia-east1.run.app/sync/v1/*'
+        $manifest.name = 'TimeWhere - Gateway Test'
+    }
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 32), [Text.UTF8Encoding]::new($false))
 }
 
 if (Test-Path -LiteralPath $zipPath) {
