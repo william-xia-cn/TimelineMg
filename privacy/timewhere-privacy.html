@@ -28,7 +28,7 @@
     <header>
       <p class="product">TimeWhere</p>
       <h1>隐私政策</h1>
-      <p class="version">生效日期：<time datetime="2026-12-20">2026 年 12 月 20 日</time></p>
+      <p class="version">生效日期：<time datetime="2027-01-01">2027 年 1 月 1 日</time></p>
       <p>TimeWhere 用于管理个人学习任务、课表和每日复盘。核心功能不需要 Google 登录；Google Drive 同步、ManageBac 导入和 Cloud MCP 分别由您选择使用。</p>
     </header>
 
@@ -40,19 +40,27 @@
     <p><strong>保存的订阅链接可能直接授予订阅访问权限，请勿公开分享。</strong>启用 Google Drive 同步后，保存的 ManageBac 订阅配置（包括私密链接）与导入后的任务、日程可能随 TimeWhere 的同步数据保存到您的 Google Drive。</p>
 
     <h2>可选的 Google Drive 同步</h2>
-    <p>您连接 Google 后，扩展通过 Chrome Identity 获取授权，跨设备读写您的 Google Drive 中专供 TimeWhere 使用的应用数据文件夹（<code>appDataFolder</code>）。扩展不访问一般 Drive 文件、Gmail、Google Calendar 或 Google Tasks。开启后，扩展可能自动同步，不会对每次上传重复提示。</p>
-    <p>同步文件可以包含任务、备注、进度、计划、分组、日程、习惯、每日总结、部分设置，以及同步时间、设备标识和删除标记。Google 邮箱用于本机连接状态显示；Google 授权凭据、账号显示字段和原始导入文件不写入正常同步文件。</p>
+    <p>您连接 Google 后，扩展通过 Chrome Identity 获取授权，读取您的 Google Drive 中专供 TimeWhere 使用的应用数据文件夹（<code>appDataFolder</code>）。扩展不访问一般 Drive 文件、Gmail、Google Calendar 或 Google Tasks。开启后，扩展可能自动同步，不会对每次上传重复提示。</p>
+    <p>同步文件可以包含任务、备注、进度、计划、分组、日程、习惯、每日总结、部分设置，以及同步时间、设备标识和删除标记。Google 邮箱用于本机账号匹配与连接状态显示；Google 授权凭据、账号显示字段和原始导入文件不写入正常同步文件。</p>
+
+    <h2>同步写入方式因版本而异</h2>
+    <p><strong>0.4.0：</strong>扩展直接把同步数据写入您的 Google Drive。</p>
+    <p><strong>0.4.1.1 和 0.4.2.0：</strong>扩展从您的 Drive 读取数据，上传时改用 TimeWhere 在 Google Cloud 上运行的同步网关，以减少多台设备同时写入造成的覆盖。<strong>目前只有已开通的账号和已登记的设备才能通过网关写入。仅在 Chrome 连接 Google 不足以开通上传。</strong>需要跨设备使用时，请先通过下方联系方式确认设备能否登记。</p>
+    <p>开启同步后，扩展会自动向网关发送变更记录、删除信息、时间、设备标识、签名，以及账号、文件和同步版本的摘要。即使您只改了一个字段，变更记录也可能包含该条记录的全部同步内容，例如任务标题与备注、日程、每日总结或带有私人订阅链接的设置。设备签名私钥保留在本机，扩展不会随此次提交发送 Google 授权令牌或浏览器 Cookie。</p>
+    <p>网关核验设备、账号、文件和版本后，使用您在云端绑定的 Google 授权读取完整的 TimeWhere 同步文件，合并变更、写回原文件并回读核实。<strong>网关处理同步数据不等于允许 Agent 访问。</strong>如果云端绑定失效或设备未获准写入，不能将本地修改视为已上传。</p>
 
     <h2>需单独授权的 Cloud MCP 试点</h2>
-    <p><strong>仅安装扩展或开启 Drive 同步，不会授权 Cloud MCP。</strong>如果您参与试点并另行绑定 Google 账号、授权 Agent，TimeWhere 的 Cloud MCP 服务会通过 Google Cloud 读取该账号的 TimeWhere 同步文件，向获授权的 Agent 提供任务及可访问的详情（包括备注）。开通写权限的空间还允许获授权的 Agent 修改其中的任务，并将变更写回同一份 Drive 文件。</p>
+    <p><strong>仅安装扩展、开启 Drive 同步或登记同步设备，不会授予 Agent 访问权限。</strong>如果您参与试点并另行绑定 Google 账号、授权 Agent，TimeWhere 的 Cloud MCP 服务会通过 Google Cloud 读取该账号的 TimeWhere 同步文件，向获授权的 Agent 提供任务及可访问的详情（包括备注）。开通写权限的空间还允许获授权的 Agent 修改其中的任务，并将变更写回同一份 Drive 文件。</p>
     <p>为提供连接及核验操作，服务保存账号与空间绑定、加密授权凭据，以及写入回执和可能含任务数据的加密核验记录；也保留必要的运维记录，例如操作结果和错误类别。Agent 已接收的数据另受该 Agent 服务的数据政策约束。</p>
     <p>临时授权记录到期即不可用，并由数据库异步清理。写入回执及加密核验记录用于避免重复写入和核查问题，目前没有固定的自动删除期限。运维日志按照托管服务的配置保留。</p>
 
     <h2>断开、保留与删除</h2>
+    <p>为核验同步、避免重复写入和处理异常，TimeWhere 服务保存设备登记资料（含公钥）、账号及文件绑定、加密授权凭据、操作摘要和写入回执。写入回执目前没有固定的自动删除期限；运维日志按托管服务配置保留。</p>
     <ul>
       <li><strong>本机：</strong>在扩展设置中断开 Google 同步会停止本机同步，但保留现有本机数据及 Drive 副本。您可在扩展里删除具体记录，或按 Chrome 的扩展数据管理方式清理本机数据。已导出的备份由您自行保管或删除。</li>
       <li><strong>Google：</strong>通过 Google 账号的第三方授权管理移除访问权限；需要删除云端同步副本时，另在 Google Drive 中管理 TimeWhere 的应用数据。撤权和删除数据是两个操作。</li>
-      <li><strong>Cloud MCP：</strong>单独断开云端连接会清除服务端保存的 Drive 绑定凭据。Chrome 断开不等于云端撤权，也不会自动删除已产生的服务记录、Drive 副本或 Agent 已接收的数据。服务记录删除请求请通过下方联系方式私下提出，由维护者核实身份和请求范围后处理。</li>
+      <li><strong>网关登记：</strong>断开本机同步不会自动撤销设备登记。需要停用登记或申请删除服务记录时，请按下方联系方式私下提出。请勿发送密钥或同步文件。</li>
+      <li><strong>云端连接：</strong>断开云端 Drive 绑定会清除服务端保存的 Drive 绑定凭据，也会影响依赖该绑定的网关写入和 Cloud MCP 访问。Chrome 断开不等于云端撤权，也不会自动删除已产生的服务记录、Drive 副本或 Agent 已接收的数据。服务记录删除请求请通过下方联系方式私下提出，由维护者核实身份和请求范围后处理。</li>
     </ul>
 
     <h2>Chrome 权限与用途</h2>
@@ -61,11 +69,11 @@
       <li><code>alarms</code> 和 <code>notifications</code>：检查、显示本地任务提醒及维护每日总结快照。</li>
       <li><code>sidePanel</code>：在侧栏显示当前任务及任务操作，提供仪表盘、任务、日历和设置的入口。</li>
       <li><code>storage</code> 和 <code>unlimitedStorage</code>：支持本地设置、任务、课表、日程、总结及运行记录等数据存储。</li>
-      <li>网络权限用于 Google Drive 同步及读取您配置的 ManageBac 订阅。扩展不从网络加载并执行 JavaScript 或 WebAssembly。</li>
+      <li>网络权限用于 Google Drive 同步、0.4.1.1 和 0.4.2.0 的 TimeWhere 网关写入及读取您配置的 ManageBac 订阅。扩展不从网络加载并执行 JavaScript 或 WebAssembly。</li>
     </ul>
 
     <h2>共享与用途限制</h2>
-    <p>开启相应功能后，Google 提供身份授权和 Drive 存储，ManageBac 处理向其订阅服务发出的请求；只有另行授权 Cloud MCP 时，TimeWhere 服务及获授权的 Agent 才参与该路径。TimeWhere 不出售用户数据，不将用户数据用于广告、信用评估或贷款，也不将其用于与已披露功能无关的用途。</p>
+    <p>开启相应功能后，Google 提供身份授权和 Drive 存储，ManageBac 处理向其订阅服务发出的请求；0.4.1.1 和 0.4.2.0 通过 TimeWhere 在 Google Cloud 上运行的网关处理同步写入。只有您另行授权后，相应的 Agent 才能通过 Cloud MCP 访问获准的数据。TimeWhere 不出售用户数据，不将用户数据用于广告、信用评估或贷款，也不将其用于与已披露功能无关的用途。</p>
     <p>TimeWhere 对从 Google API 获取的信息的使用和传输遵循 <a href="https://developer.chrome.com/docs/webstore/program-policies/limited-use">Chrome Web Store 用户数据政策的 Limited Use 要求</a>以及 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>。</p>
     <p>本政策页不加载分析脚本。访问本页时，托管方 GitHub Pages 会为安全目的记录访客 IP 地址，详见 <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub 隐私声明</a>。</p>
 
