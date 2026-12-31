@@ -10,6 +10,7 @@ import { pilotConnection } from './pilot-connect.js';
 import { pilotWriteGrants } from './pilot-write-config.js';
 import { TaskWrites } from './task-writes.js';
 import { FirestoreWriteJournal } from './write-journal.js';
+import { ChromeSync } from './chrome-sync.js';
 
 function required(name: string): string {
     const value = process.env[name]?.trim();
@@ -48,11 +49,15 @@ const google = new Google({
 const verify = jwtVerifier({ issuer, jwksUrl: jwks.href, audience: `${origin}/mcp` });
 const connections = new Connections(store, google, vault);
 const writeGrants = pilotWriteGrants(process.env);
-const writes = writeGrants.size ? new TaskWrites(writeGrants, store, google, vault, new FirestoreWriteJournal(db)) : undefined;
+const journal = new FirestoreWriteJournal(db);
+const chromeSync = process.env.TIMEWHERE_SYNC_DEVICES ? new ChromeSync({ grants: writeGrants, store, google, vault, journal },
+    JSON.parse(process.env.TIMEWHERE_SYNC_DEVICES), origin) : undefined;
+const writes = writeGrants.size ? new TaskWrites(writeGrants, store, google, vault, journal,
+    undefined, undefined, chromeSync?.recover.bind(chromeSync)) : undefined;
 const server = createCloudMcp({
     origin, issuer, verify,
     queries: new Queries(store, google, vault, cursorKey),
-    connections, store, writes,
+    connections, store, writes, chromeSync,
     pilot: process.env.TIMEWHERE_PILOT_CONNECT === '1' ? pilotConnection({ origin, issuer, db, store, connections, verify }) : undefined
 });
 const bind = publicUrl.protocol === 'http:' ? '127.0.0.1' : (process.env.TIMEWHERE_MCP_BIND ?? '127.0.0.1');

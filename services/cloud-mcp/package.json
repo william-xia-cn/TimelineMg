@@ -12,6 +12,7 @@
     "start": "node build/src/main.js",
     "connection": "node build/src/connection-cli.js",
     "locks:scan": "node build/src/write-lock-scan.js",
+    "protection:scan": "node build/src/protection-job.js",
     "smoke": "node build/src/remote-smoke.js",
     "preflight": "node build/src/preflight.js"
   },

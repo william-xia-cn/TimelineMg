@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import type { VerifyCaller } from './auth.js';
+import type { ChromeSync } from './chrome-sync.js';
 import { Connections } from './connection.js';
 import { showConnectionPage } from './connection-page.js';
 import { detailInput, listInput, Queries, spaceInput } from './tasks.js';
@@ -20,6 +21,7 @@ export interface ServerOptions {
     connections: Connections;
     store: Store;
     writes?: TaskWrites;
+    chromeSync?: ChromeSync;
     pilot?: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>;
 }
 
@@ -32,14 +34,14 @@ function reason(error: unknown): string {
     return error instanceof ServiceError ? error.reason : 'service_unavailable';
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+async function readJson(req: IncomingMessage, maximum = 65536): Promise<unknown> {
     const contentType = req.headers['content-type']?.split(';')[0].trim().toLowerCase();
     if (contentType !== 'application/json') throw new ServiceError('invalid_request');
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req.iterator({ destroyOnReturn: false })) {
         size += chunk.length;
-        if (size > 65536) throw new ServiceError('request_too_large');
+        if (size > maximum) throw new ServiceError('request_too_large');
         chunks.push(chunk);
     }
     try {
@@ -128,6 +130,13 @@ export function createCloudMcp(options: ServerOptions) {
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Referrer-Policy', 'no-referrer');
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (req.url === '/sync/v1/commit' && options.chromeSync) {
+            const origin = req.headers.origin;
+            if (!origin || !options.chromeSync.accepts(origin)) return json(res, 403, { reason: 'invalid_origin' });
+            if (req.method !== 'POST') return json(res, 405, { reason: 'method_not_allowed' });
+            const input = await readJson(req, 16 * 1024 * 1024);
+            return json(res, 200, await options.chromeSync.submit(origin, input));
+        }
         if (req.headers.origin !== undefined && req.headers.origin !== options.origin) {
             return json(res, 403, { reason: 'invalid_origin' });
         }
